@@ -1,0 +1,657 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>QuotaPulse — T3 Code Live Quota</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    background: transparent;
+    color: var(--foreground, #ECEEF2);
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .qp-root {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    width: 100%;
+  }
+
+  .qp-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .qp-title-row {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+  }
+  .qp-title {
+    font-size: 14px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+  .qp-meta {
+    font-size: 11px;
+    color: var(--muted-foreground, #8C95A6);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .seg {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 8px;
+    background: var(--secondary, rgba(128,128,128,0.12));
+  }
+  .seg button {
+    border: none;
+    background: transparent;
+    color: var(--muted-foreground, #8C95A6);
+    font-size: 11px;
+    font-weight: 500;
+    padding: 3.5px 8px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-family: inherit;
+    transition: background 0.14s ease, color 0.14s ease;
+  }
+  .seg button.active {
+    background: var(--card, rgba(255,255,255,0.12));
+    color: var(--foreground, #F4F6F9);
+    font-weight: 600;
+    box-shadow: 0 1px 2px rgba(0,0,0,0.12);
+  }
+
+  /* Two-column fluid layout on desktop T3 Code (728px), stacked on narrow */
+  .qp-grid {
+    display: grid;
+    grid-template-columns: 1fr 1.08fr;
+    gap: 12px;
+    align-items: stretch;
+  }
+  @media (max-width: 620px) {
+    .qp-grid { grid-template-columns: 1fr; }
+  }
+
+  .qp-panel {
+    background: var(--card, rgba(255,255,255,0.04));
+    border: 1px solid var(--border, rgba(255,255,255,0.10));
+    border-radius: var(--radius, 12px);
+    overflow: hidden;
+  }
+
+  /* Provider rows */
+  .prow {
+    padding: 12px 14px;
+    cursor: pointer;
+    transition: background 0.14s ease;
+  }
+  .prow + .prow {
+    border-top: 1px solid var(--border, rgba(255,255,255,0.08));
+  }
+  .prow:hover {
+    background: var(--secondary, rgba(128,128,128,0.07));
+  }
+  .prow-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 7px;
+  }
+  .pident {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+  .pdot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .pname {
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .pplan {
+    font-size: 10.5px;
+    color: var(--muted-foreground, #8C95A6);
+  }
+  .ppct {
+    font-size: 14px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    font-family: var(--font-mono, ui-monospace, Menlo, monospace);
+  }
+  .bar-track {
+    position: relative;
+    height: 5px;
+    border-radius: 999px;
+    background: rgba(128,128,128,0.24);
+    margin-bottom: 7px;
+  }
+  .bar-fill {
+    height: 100%;
+    border-radius: 999px;
+    transition: width 0.3s ease;
+  }
+  .bar-tick {
+    position: absolute;
+    top: -1.5px;
+    bottom: -1.5px;
+    width: 1.5px;
+    border-radius: 1px;
+    background: var(--foreground, #FFFFFF);
+    opacity: 0.65;
+  }
+  .prow-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 10.5px;
+    color: var(--muted-foreground, #8C95A6);
+    font-variant-numeric: tabular-nums;
+  }
+  .prow-warn {
+    color: var(--warning, #F59E0B);
+    font-weight: 500;
+  }
+  .prow-detail {
+    margin-top: 9px;
+    padding-top: 8px;
+    border-top: 1px dashed var(--border, rgba(255,255,255,0.08));
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--muted-foreground, #8C95A6);
+  }
+  .sub-win {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .sub-win-head {
+    display: flex;
+    justify-content: space-between;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Heatmap panel */
+  .hm-panel {
+    padding: 13px 14px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 9px;
+  }
+  .hm-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .hm-title {
+    font-size: 12.5px;
+    font-weight: 600;
+  }
+  .hm-readout {
+    height: 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--muted-foreground, #8C95A6);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    overflow: hidden;
+  }
+  .hm-readout strong {
+    color: var(--foreground, #ECEEF2);
+    font-weight: 600;
+  }
+  .hm-months {
+    display: flex;
+    align-items: center;
+    gap: 3.5px;
+    padding-left: 18px;
+    margin-bottom: 3px;
+  }
+  .hm-mcell {
+    width: 13px;
+    height: 12px;
+    position: relative;
+    flex-shrink: 0;
+  }
+  .hm-mcell span {
+    position: absolute;
+    left: 0;
+    top: 0;
+    font-size: 9.5px;
+    color: var(--muted-foreground, #8C95A6);
+    white-space: nowrap;
+  }
+  .hm-body {
+    display: flex;
+    align-items: flex-start;
+    gap: 3.5px;
+  }
+  .hm-wk {
+    display: flex;
+    flex-direction: column;
+    gap: 3.5px;
+    width: 14.5px;
+    flex-shrink: 0;
+  }
+  .hm-wk span {
+    height: 13px;
+    line-height: 13px;
+    font-size: 9px;
+    color: var(--muted-foreground, #8C95A6);
+  }
+  .hm-col {
+    display: flex;
+    flex-direction: column;
+    gap: 3.5px;
+  }
+  .hm-cell {
+    width: 13px;
+    height: 13px;
+    border-radius: 3px;
+    cursor: default;
+    transition: transform 0.1s ease, outline 0.1s ease;
+  }
+  .hm-cell:hover {
+    transform: scale(1.18);
+    outline: 1.5px solid var(--foreground, #FFFFFF);
+    outline-offset: -0.5px;
+  }
+  .hm-cell.empty { opacity: 0; pointer-events: none; }
+
+  .hm-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 10.5px;
+    color: var(--muted-foreground, #8C95A6);
+    font-variant-numeric: tabular-nums;
+  }
+  .hm-legend {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+  }
+  .hm-leg-sq {
+    width: 10px;
+    height: 10px;
+    border-radius: 2.5px;
+    display: inline-block;
+  }
+</style>
+</head>
+<body>
+<div class="qp-root" id="root"></div>
+
+<script>
+const SNAP = window.__INITIAL_QUOTA__ || null;
+
+const state = {
+  metric: "remaining", // remaining | used
+  hmFilter: "all",     // all | antigravity | codex | opencode
+  hmMetric: "tokens",  // tokens | cost
+  expandedId: null,
+  hoveredDay: null,
+};
+
+const PALETTE_DARK = ["rgba(128,128,128,0.14)", "#0e4429", "#006d32", "#26a641", "#39d353"];
+const PALETTE_LIGHT = ["rgba(128,128,128,0.13)", "#9be9a8", "#40c463", "#30a14e", "#216e39"];
+
+function isLightMode() {
+  const m = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)");
+  return m ? m.matches : false;
+}
+function hmColor(lvl) {
+  const pal = isLightMode() ? PALETTE_LIGHT : PALETTE_DARK;
+  return pal[Math.max(0, Math.min(4, lvl || 0))];
+}
+function provColor(id, rem) {
+  if (rem != null && rem <= 12) return "#F55661";
+  if (rem != null && rem <= 25) return "#F09E29";
+  if (id === "antigravity") return "#38BDF8";
+  if (id === "codex") return "#8F85FF";
+  return "#34D399";
+}
+function fmtTok(n) {
+  if (!n || n <= 0) return "0";
+  if (n >= 1e9) return (n / 1e9).toFixed(2) + "B";
+  if (n >= 1e6) return (n / 1e6).toFixed(1) + "M";
+  if (n >= 1e3) return (n / 1e3).toFixed(1) + "k";
+  return String(n);
+}
+function fmtUsd(v) {
+  if (!v) return "$0";
+  if (v >= 1000) return "$" + (v / 1000).toFixed(1) + "k";
+  if (v >= 100) return "$" + Math.round(v);
+  if (v >= 10) return "$" + v.toFixed(1);
+  return "$" + v.toFixed(2);
+}
+function fmtCd(iso) {
+  if (!iso) return "满额";
+  const sec = Math.floor((Date.parse(iso) - Date.now()) / 1000);
+  if (sec <= 0) return "即将重置";
+  const d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600), m = Math.floor((sec % 3600) / 60);
+  if (d > 0) return `${d}天${h}时`;
+  if (h > 0) return `${h}时${m}分`;
+  return `${Math.max(1, m)}分`;
+}
+function shortDate(ymd) {
+  const p = ymd.split("-");
+  return `${parseInt(p[1], 10)}月${parseInt(p[2], 10)}日`;
+}
+function valOf(w) {
+  if (!w) return null;
+  return state.metric === "used" ? w.usedPercent : w.remainingPercent;
+}
+function pacePos(w) {
+  if (!w || !w.pace || w.pace.expectedUsedPercent == null) return null;
+  return state.metric === "used" ? w.pace.expectedUsedPercent : (100 - w.pace.expectedUsedPercent);
+}
+function dayLevel(d) {
+  const lv = d.levels || {};
+  const map = {
+    all: state.hmMetric === "cost" ? lv.allCost : lv.allTokens,
+    antigravity: state.hmMetric === "cost" ? lv.antigravityCost : lv.antigravityTokens,
+    codex: state.hmMetric === "cost" ? lv.codexCost : lv.codexTokens,
+    opencode: state.hmMetric === "cost" ? lv.opencodeCost : lv.opencodeTokens,
+  };
+  return map[state.hmFilter] || 0;
+}
+function dayVals(d) {
+  if (state.hmFilter === "antigravity") return { tok: d.antigravityTokens, cost: d.antigravityCost };
+  if (state.hmFilter === "codex") return { tok: d.codexTokens, cost: d.codexCost };
+  if (state.hmFilter === "opencode") return { tok: d.opencodeTokens, cost: d.opencodeCost };
+  return { tok: d.tokens, cost: d.costUsd };
+}
+
+function renderProviders() {
+  const provs = (SNAP && SNAP.providers) || [];
+  return provs.map(p => {
+    const hw = (p.windows || []).find(w => w.id === p.headlineWindowId) || (p.windows || [])[0];
+    const sw = (p.windows || []).find(w => w.id === p.secondaryWindowId);
+    const v = valOf(hw);
+    const pct = v != null ? Math.round(v) : "--";
+    const col = provColor(p.id, hw ? hw.remainingPercent : 100);
+    const pp = pacePos(hw);
+    const planTxt = (p.plan && p.plan.toLowerCase() !== p.name.toLowerCase()) ? `<span class="pplan">${p.plan}</span>` : "";
+
+    let rightFoot = "";
+    if (p.id === "codex" && p.extras?.resetCreditsCount > 0) {
+      const hrs = p.extras.nextResetCreditExpiresAt ? (Date.parse(p.extras.nextResetCreditExpiresAt) - Date.now()) / 3600000 : 999;
+      if (hrs > 0 && hrs < 36) {
+        rightFoot = `<span class="prow-warn">${p.extras.resetCreditsCount}次免费重置 · ${Math.ceil(hrs)}h后过期</span>`;
+      } else {
+        rightFoot = `<span>${p.extras.resetCreditsCount}次免费重置可用</span>`;
+      }
+    } else if (p.id === "antigravity" && sw) {
+      rightFoot = `<span>5小时 ${Math.round(valOf(sw) || 0)}%</span>`;
+    } else if (p.id === "opencode") {
+      const ps = (p.windows || []).slice(0, 2).map(w => `${w.label.replace(/窗口|额度/g, "")} ${Math.round(valOf(w) || 0)}%`);
+      rightFoot = `<span>${ps.join(" · ")}</span>`;
+    }
+
+    let detailHtml = "";
+    if (state.expandedId === p.id) {
+      const parts = [];
+      if (p.account) parts.push(`<div style="font-family:var(--font-mono,monospace);font-size:10px">${p.account}</div>`);
+      if ((p.windows || []).length > 1) {
+        for (const w of p.windows) {
+          const wv = valOf(w);
+          const wc = provColor(p.id, w.remainingPercent);
+          parts.push(`
+            <div class="sub-win">
+              <div class="sub-win-head"><span>${w.label}</span><span>${w.resetsAt ? fmtCd(w.resetsAt) + " · " : ""}<strong style="color:var(--foreground)">${wv != null ? Math.round(wv) + "%" : "--"}</strong></span></div>
+              <div class="bar-track" style="height:3.5px;margin-bottom:0"><div class="bar-fill" style="width:${wv || 0}%;background:${wc}"></div></div>
+            </div>
+          `);
+        }
+      } else if (hw?.pace?.deltaPercent != null) {
+        const msg = hw.pace.willLastToReset === false && hw.pace.etaSeconds
+          ? `速率超前 ${Math.abs(Math.round(hw.pace.deltaPercent))}% · 预计 ${Math.floor(hw.pace.etaSeconds / 86400)}天${Math.floor((hw.pace.etaSeconds % 86400) / 3600)}时后触顶`
+          : `消耗节奏平稳`;
+        parts.push(`<div>${msg}</div>`);
+      }
+      const statLine = [];
+      if (p.t3Usage?.today?.tokens) statLine.push(`今日 ${fmtTok(p.t3Usage.today.tokens)} · ${fmtUsd(p.t3Usage.today.costUsd)}`);
+      if (p.t3Usage?.last7d?.tokens) statLine.push(`7日 ${fmtTok(p.t3Usage.last7d.tokens)} · ${fmtUsd(p.t3Usage.last7d.costUsd)}`);
+      if (p.extras?.cacheHitRate != null) statLine.push(`缓存命中 ${p.extras.cacheHitRate}%`);
+      if (statLine.length) parts.push(`<div style="font-size:10px">${statLine.join(" · ")}</div>`);
+      detailHtml = `<div class="prow-detail">${parts.join("")}</div>`;
+    }
+
+    const shortLabel = hw ? hw.label.replace(/^Gemini · /, "") : p.source;
+    return `
+      <div class="prow" data-expand="${p.id}">
+        <div class="prow-head">
+          <div class="pident">
+            <span class="pdot" style="background:${col}"></span>
+            <span class="pname">${p.name}</span>
+            ${planTxt}
+          </div>
+          <span class="ppct">${pct}%</span>
+        </div>
+        <div class="bar-track">
+          <div class="bar-fill" style="width:${Math.max(0, Math.min(100, v || 0))}%;background:${col}"></div>
+          ${pp != null ? `<div class="bar-tick" style="left:${Math.max(2, Math.min(98, pp))}%"></div>` : ""}
+        </div>
+        <div class="prow-foot">
+          <span>${shortLabel}${hw && hw.resetsAt ? ` · ${fmtCd(hw.resetsAt)}后重置` : ""}</span>
+          ${rightFoot}
+        </div>
+        ${detailHtml}
+      </div>
+    `;
+  }).join("");
+}
+
+function renderHeatmap() {
+  const t3 = SNAP && SNAP.t3Summary;
+  const hm = t3 && t3.heatmap;
+  if (!hm || !hm.days || !hm.days.length) {
+    return `<div class="hm-panel"><div class="hm-title">每日用量</div><div class="qp-meta">暂无本地历史数据</div></div>`;
+  }
+  const totalWeeks = Math.floor(hm.days.length / 7);
+  const showWeeks = Math.min(18, totalWeeks);
+  const startW = totalWeeks - showWeeks;
+  const cols = [];
+  for (let w = startW; w < totalWeeks; w++) {
+    cols.push(hm.days.slice(w * 7, w * 7 + 7));
+  }
+
+  const monthHtml = cols.map((col, ci) => {
+    const m = parseInt(col[0].day.split("-")[1], 10);
+    let label = "";
+    if (ci === 0) {
+      const nextM = cols[1] ? parseInt(cols[1][0].day.split("-")[1], 10) : m;
+      if (nextM === m) label = `${m}月`;
+    } else {
+      const prevM = parseInt(cols[ci - 1][0].day.split("-")[1], 10);
+      if (prevM !== m) label = `${m}月`;
+    }
+    return `<div class="hm-mcell">${label ? `<span>${label}</span>` : ""}</div>`;
+  }).join("");
+
+  const colsHtml = cols.map((col, ci) => `
+    <div class="hm-col">
+      ${col.map((d, ri) => {
+        if (d.isFuture) return `<div class="hm-cell empty"></div>`;
+        const lv = dayLevel(d);
+        return `<div class="hm-cell" data-day="${d.day}" style="background:${hmColor(lv)}"></div>`;
+      }).join("")}
+    </div>
+  `).join("");
+
+  let readoutLeft = `活跃 <strong>${hm.activeDays}</strong> 天 · 连续 <strong>${hm.currentStreak}</strong> 天`;
+  let readoutRight = `今日 ${fmtUsd(t3.today.costUsd)} · 7日 ${fmtUsd(t3.last7d.costUsd)}`;
+  if (state.hoveredDay) {
+    const d = hm.days.find(x => x.day === state.hoveredDay);
+    if (d) {
+      const vals = dayVals(d);
+      readoutLeft = vals.tok > 0
+        ? `<strong>${shortDate(d.day)}</strong> · ${fmtTok(vals.tok)} · ${fmtUsd(vals.cost)}`
+        : `<strong>${shortDate(d.day)}</strong> · 无使用记录`;
+      if (state.hmFilter === "all" && vals.tok > 0) {
+        const bp = [];
+        if (d.antigravityTokens > 0) bp.push(`AGY ${fmtUsd(d.antigravityCost)}`);
+        if (d.codexTokens > 0) bp.push(`CDX ${fmtUsd(d.codexCost)}`);
+        if (d.opencodeTokens > 0) bp.push(`OC ${fmtTok(d.opencodeTokens)}`);
+        readoutRight = bp.join(" · ");
+      } else {
+        readoutRight = "";
+      }
+    }
+  }
+
+  return `
+    <div class="hm-panel">
+      <div class="hm-head">
+        <span class="hm-title">每日用量热力图</span>
+        <div style="display:flex;gap:4px;align-items:center">
+          <div class="seg">
+            ${[["all","全部"],["antigravity","AGY"],["codex","Codex"],["opencode","OC"]].map(([id, lbl]) =>
+              `<button data-hf="${id}" class="${state.hmFilter === id ? "active" : ""}">${lbl}</button>`
+            ).join("")}
+          </div>
+          <div class="seg">
+            <button data-hm="tokens" class="${state.hmMetric === "tokens" ? "active" : ""}">Tok</button>
+            <button data-hm="cost" class="${state.hmMetric === "cost" ? "active" : ""}">$</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="hm-readout" id="hm-readout">
+        <span>${readoutLeft}</span>
+        <span>${readoutRight}</span>
+      </div>
+
+      <div>
+        <div class="hm-months">${monthHtml}</div>
+        <div class="hm-body">
+          <div class="hm-wk">
+            <span></span><span>一</span><span></span><span>三</span><span></span><span>五</span><span></span>
+          </div>
+          ${colsHtml}
+        </div>
+      </div>
+
+      <div class="hm-foot">
+        <span>7日缓存节省 ${fmtUsd(t3.last7d.cacheSavingsUsd)}</span>
+        <span class="hm-legend">
+          少
+          ${[0,1,2,3,4].map(l => `<span class="hm-leg-sq" style="background:${hmColor(l)}"></span>`).join("")}
+          多
+        </span>
+      </div>
+    </div>
+  `;
+}
+
+function render() {
+  const root = document.getElementById("root");
+  if (!SNAP) {
+    root.innerHTML = `<div class="qp-panel" style="padding:14px">等待数据...</div>`;
+    return;
+  }
+  const ts = SNAP.collectedAt ? SNAP.collectedAt.replace("T", " ").slice(0, 16) + " UTC" : "";
+  root.innerHTML = `
+    <div class="qp-top">
+      <div class="qp-title-row">
+        <span class="qp-title">QuotaPulse</span>
+        <span class="qp-meta">${ts} · 点击任意行展开详情</span>
+      </div>
+      <div class="seg">
+        <button data-m="remaining" class="${state.metric === "remaining" ? "active" : ""}">剩余 %</button>
+        <button data-m="used" class="${state.metric === "used" ? "active" : ""}">已用 %</button>
+      </div>
+    </div>
+    <div class="qp-grid">
+      <div class="qp-panel">${renderProviders()}</div>
+      <div class="qp-panel">${renderHeatmap()}</div>
+    </div>
+  `;
+}
+
+document.addEventListener("click", (e) => {
+  const m = e.target.closest("[data-m]");
+  if (m) { state.metric = m.getAttribute("data-m"); render(); return; }
+  const hf = e.target.closest("[data-hf]");
+  if (hf) { state.hmFilter = hf.getAttribute("data-hf"); render(); return; }
+  const hm = e.target.closest("[data-hm]");
+  if (hm) { state.hmMetric = hm.getAttribute("data-hm"); render(); return; }
+  const exp = e.target.closest("[data-expand]");
+  if (exp) {
+    const id = exp.getAttribute("data-expand");
+    state.expandedId = state.expandedId === id ? null : id;
+    render();
+  }
+});
+
+function updateReadout() {
+  const el = document.getElementById("hm-readout");
+  const t3 = SNAP && SNAP.t3Summary;
+  const hm = t3 && t3.heatmap;
+  if (!el || !hm) return;
+  let left = `活跃 <strong>${hm.activeDays}</strong> 天 · 连续 <strong>${hm.currentStreak}</strong> 天`;
+  let right = `今日 ${fmtUsd(t3.today.costUsd)} · 7日 ${fmtUsd(t3.last7d.costUsd)}`;
+  if (state.hoveredDay) {
+    const d = hm.days.find(x => x.day === state.hoveredDay);
+    if (d) {
+      const vals = dayVals(d);
+      left = vals.tok > 0
+        ? `<strong>${shortDate(d.day)}</strong> · ${fmtTok(vals.tok)} · ${fmtUsd(vals.cost)}`
+        : `<strong>${shortDate(d.day)}</strong> · 无使用记录`;
+      if (state.hmFilter === "all" && vals.tok > 0) {
+        const bp = [];
+        if (d.antigravityTokens > 0) bp.push(`AGY ${fmtUsd(d.antigravityCost)}`);
+        if (d.codexTokens > 0) bp.push(`CDX ${fmtUsd(d.codexCost)}`);
+        if (d.opencodeTokens > 0) bp.push(`OC ${fmtTok(d.opencodeTokens)}`);
+        right = bp.join(" · ");
+      } else {
+        right = "";
+      }
+    }
+  }
+  el.innerHTML = `<span>${left}</span><span>${right}</span>`;
+}
+
+document.addEventListener("mouseover", (e) => {
+  const cell = e.target.closest("[data-day]");
+  if (cell) {
+    const day = cell.getAttribute("data-day");
+    if (state.hoveredDay !== day) {
+      state.hoveredDay = day;
+      updateReadout();
+    }
+  }
+});
+document.addEventListener("mouseout", (e) => {
+  if (e.target.closest("[data-day]") && state.hoveredDay) {
+    state.hoveredDay = null;
+    updateReadout();
+  }
+});
+
+render();
+</script>
+</body>
+</html>

@@ -1,0 +1,14 @@
+# Build outputs & macOS artifacts
+build/
+*.app/
+.DS_Store
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Local debug previews / personal snapshots
+ui/t3_preview.html
+*.bak
+*.tmp
+.cache/

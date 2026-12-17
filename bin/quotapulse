@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""
+QuotaPulse CLI & Local Web Server Helper
+Usage:
+  quotapulse              # Pretty ANSI terminal readout (cached instant + --live flag)
+  quotapulse --live       # Force live query across AGY, Codex, OpenCode Go
+  quotapulse --app        # Launch native macOS Menu Bar & Desktop Widget app
+  quotapulse --web [port] # Start lightweight local web dashboard (default: 17420)
+"""
+
+from __future__ import annotations
+
+import argparse
+import http.server
+import json
+import os
+import subprocess
+import sys
+import urllib.parse
+import webbrowser
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+COLLECTOR = ROOT / "collector" / "quota_collector.py"
+AGENT_HUB = ROOT / "collector" / "agent_hub.py"
+DASHBOARD_HTML = ROOT / "ui" / "dashboard.html"
+APP_BUNDLE = ROOT / "build" / "QuotaPulse.app"
+
+
+def print_agents_terminal(ping: bool = False) -> None:
+    cmd = ["/usr/bin/python3", str(AGENT_HUB), "--scan"] + (["--ping"] if ping else [])
+    data = json.loads(subprocess.check_output(cmd, text=True))
+    print(f"\n\033[1mQuotaPulse 3.0 · Multi-Agent Hub\033[0m \033[90m({data.get('durationMs', 0)}ms)\033[0m")
+    print("\033[90m" + "─" * 64 + "\033[0m")
+    for a in data.get("agents") or []:
+        st = a.get("endpointStatus") or "configured"
+        dot = "\033[32m●\033[0m" if st in ("online", "configured") else "\033[31m●\033[0m"
+        eff = f" [{a['reasoningEffort']}]" if a.get("reasoningEffort") else ""
+        ep = f"  \033[90m{a['endpoint']} ({st})\033[0m" if a.get("endpoint") else ""
+        print(f" {dot} \033[1m{a['name']:<22}\033[0m {a.get('activeModel') or 'default'}{eff}{ep}")
+        print(f"   \033[90mMCP: {a.get('mcpCount', 0)}  ·  Skills: {a.get('skillCount', 0)}  ·  Profiles: {len(a.get('profiles') or [])}\033[0m")
+    sc = data.get("skillCounts") or {}
+    mcps = data.get("mcpServers") or []
+    print(f"\n\033[90mUnified MCPs: {len(mcps)}  ·  Skills Total: {sc.get('total', 0)} (Shared {sc.get('shared', 0)} / Codex {sc.get('codex', 0)} / Claude {sc.get('claude', 0)})\033[0m\n")
+
+
+def fetch_snapshot(live: bool) -> dict:
+    cmd = ["/usr/bin/python3", str(COLLECTOR)]
+    if not live:
+        cmd.append("--cached")
+    out = subprocess.check_output(cmd, text=True)
+    return json.loads(out)
+
+
+def ansi_bar(pct: float, width: int = 18) -> str:
+    pct = max(0.0, min(100.0, pct))
+    filled = int(round((pct / 100.0) * width))
+    color = "\033[38;5;203m" if pct <= 15 else ("\033[38;5;214m" if pct <= 30 else "\033[38;5;78m")
+    return f"{color}{'█' * filled}\033[90m{'░' * (width - filled)}\033[0m"
+
+
+def print_terminal(snap: dict) -> None:
+    print(f"\n\033[1mQuotaPulse\033[0m \033[90m· {snap.get('collectedAt', '')}\033[0m")
+    print("\033[90m" + "─" * 58 + "\033[0m")
+    for p in snap.get("providers") or []:
+        plan = f" [{p['plan']}]" if p.get("plan") else ""
+        print(f"\033[1m{p['name']}\033[0m\033[90m{plan} · {p.get('account') or p.get('source')}\033[0m")
+        for w in p.get("windows") or []:
+            rem = w.get("remainingPercent")
+            if rem is None:
+                continue
+            rst = (w.get("resetsAt") or "")[:16].replace("T", " ")
+            print(f"  {w['label']:<18} {ansi_bar(rem)} {rem:5.1f}% 剩余  \033[90m{rst}\033[0m")
+        if p["id"] == "codex" and (p.get("extras") or {}).get("resetCreditsCount"):
+            ex = p["extras"]
+            print(f"  \033[33m↻ 免费重置: {ex['resetCreditsCount']} 次 (最近过期 {ex.get('nextResetCreditExpiresAt', '')})\033[0m")
+        print()
+    t3 = snap.get("t3Summary") or {}
+    if t3.get("available"):
+        hm = t3.get("heatmap") or {}
+        streak_txt = f" · 活跃 {hm.get('activeDays', 0)}天 / 连续 {hm.get('currentStreak', 0)}天" if hm else ""
+        print(
+            f"\033[90mT3 Code 统计: 今日 ${t3['today']['costUsd']:.2f} · "
+            f"7日 ${t3['last7d']['costUsd']:.2f} · 缓存节省 ${t3['last7d']['cacheSavingsUsd']:.2f}{streak_txt}\033[0m\n"
+        )
+
+
+def serve_web(port: int, open_browser: bool) -> None:
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_GET(self):
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path in ("/", "/index.html"):
+                body = DASHBOARD_HTML.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if parsed.path == "/api/quota":
+                qs = urllib.parse.parse_qs(parsed.query)
+                live = qs.get("live", ["0"])[0] == "1"
+                snap = fetch_snapshot(live=live)
+                body = json.dumps(snap, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_error(404)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    url = f"http://127.0.0.1:{port}/?mode=popover"
+    print(f"QuotaPulse Web Dashboard listening on {url} (Ctrl+C to stop)")
+    if open_browser:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        server.shutdown()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="QuotaPulse CLI & Dashboard")
+    parser.add_argument("--live", action="store_true", help="Force live quota fetch")
+    parser.add_argument("--agents", action="store_true", help="Inspect local AI agents, MCPs, skills & proxy health")
+    parser.add_argument("--ping", action="store_true", help="With --agents, probe remote endpoints too")
+    parser.add_argument("--json", action="store_true", help="Print raw JSON")
+    parser.add_argument("--app", action="store_true", help="Launch QuotaPulse.app")
+    parser.add_argument("--web", nargs="?", const=17420, type=int, help="Run local web dashboard on port")
+    parser.add_argument("--no-open", action="store_true", help="Do not auto-open browser with --web")
+    args = parser.parse_args()
+
+    if args.agents:
+        print_agents_terminal(ping=args.ping)
+        return 0
+
+    if args.app:
+        if not APP_BUNDLE.exists():
+            subprocess.check_call(["bash", str(ROOT / "macos" / "build_app.sh")])
+        subprocess.check_call(["open", str(APP_BUNDLE)])
+        return 0
+
+    if args.web is not None:
+        serve_web(args.web, open_browser=not args.no_open)
+        return 0
+
+    snap = fetch_snapshot(live=args.live)
+    if args.json:
+        print(json.dumps(snap, ensure_ascii=False, indent=2))
+    else:
+        print_terminal(snap)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
