@@ -89,6 +89,7 @@ struct AgentHubView: View {
     @State private var expandedAgentID: String? = "codex"
     @State private var searchText: String = ""
     @State private var subSection: Int = 0 // 0=Agents, 1=MCP, 2=Skills (popover only)
+    @State private var skillSourceFilter: String = "全部"
 
     private var hub: AgentHubSnapshot? { store.agentHub }
 
@@ -193,10 +194,20 @@ struct AgentHubView: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("多 Agent 配置中心")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundColor(tokens.primaryText)
-                    Text("热切换 Codex 模型/推理强度与 Claude Code (CC-Switch) 配置档，自动备份原子写入，绝不暴露密钥")
+                    HStack(spacing: 7) {
+                        Text("多 Agent 配置中心")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(tokens.primaryText)
+                        if let sp = hub?.systemProxy, !sp.isEmpty {
+                            Text("系统代理 \(sp)")
+                                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                .foregroundColor(tokens.secondaryText)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(tokens.pillFill))
+                        }
+                    }
+                    Text("热切换 Codex / Claude 模型与 CC-Switch 线路，管理全平台 MCP、Skills 与本地隧道，自动备份原子写入")
                         .font(.system(size: 11))
                         .foregroundColor(tokens.secondaryText)
                 }
@@ -329,14 +340,21 @@ struct AgentHubView: View {
                             }
 
                             if ag.endpointStatus == "offline" {
-                                Text("代理离线")
+                                Text("本地代理离线")
                                     .font(.system(size: 9, weight: .semibold))
                                     .foregroundColor(.orange)
                                     .padding(.horizontal, 5)
                                     .padding(.vertical, 1)
                                     .background(Capsule().fill(Color.orange.opacity(0.16)))
+                            } else if ag.endpointStatus == "timeout" {
+                                Text("直连超时")
+                                    .font(.system(size: 9, weight: .medium))
+                                    .foregroundColor(tokens.secondaryText)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Capsule().fill(tokens.pillFill))
                             } else if let ms = ag.latencyMs {
-                                Text("\(ms)ms")
+                                Text(ag.viaProxy == true ? "\(ms)ms · 代理" : "\(ms)ms")
                                     .font(.system(size: 9, weight: .medium).monospacedDigit())
                                     .foregroundColor(.green)
                             }
@@ -430,30 +448,81 @@ struct AgentHubView: View {
                                 .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(tokens.pillFill))
                             }
                         }
+
+                        if !ag.profiles.isEmpty {
+                            HStack(spacing: 6) {
+                                Text("CC-Switch 线路")
+                                    .font(.system(size: 10.5))
+                                    .foregroundColor(tokens.secondaryText)
+                                Spacer()
+                                NativeMenuButton(items: ag.profiles.map { prof in
+                                    let hostSub = prof.host.map { " (\($0.replacingOccurrences(of: "https://", with: "").replacingOccurrences(of: "http://", with: "")))" } ?? ""
+                                    return (title: "\(prof.name)\(hostSub)", checked: prof.isCurrent, action: { store.onApplyCodexProfile?(prof.id) })
+                                }) {
+                                    HStack(spacing: 4) {
+                                        Text(ag.providerLabel ?? "选择配置档")
+                                            .font(.system(size: 10.5, weight: .medium))
+                                            .lineLimit(1)
+                                        Image(systemName: "chevron.up.chevron.down")
+                                            .font(.system(size: 8.5))
+                                    }
+                                    .foregroundColor(tokens.primaryText)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(tokens.pillFill))
+                                }
+                            }
+                        }
                     }
 
-                    // Claude Code inline control: CC-Switch Profile Hot-Switcher
-                    if ag.id == "claude" && !ag.profiles.isEmpty {
-                        HStack(spacing: 6) {
-                            Text("CC-Switch 线路")
-                                .font(.system(size: 10.5))
-                                .foregroundColor(tokens.secondaryText)
-                            Spacer()
-                            NativeMenuButton(items: ag.profiles.map { prof in
-                                let hostSub = prof.host.map { " (\($0.replacingOccurrences(of: "https://", with: "").replacingOccurrences(of: "http://", with: "")))" } ?? ""
-                                return (title: "\(prof.name)\(hostSub)", checked: prof.isCurrent, action: { store.onApplyClaudeProfile?(prof.id) })
-                            }) {
-                                HStack(spacing: 4) {
-                                    Text(ag.providerLabel ?? "切换配置档")
-                                        .font(.system(size: 10.5, weight: .medium))
-                                        .lineLimit(1)
-                                    Image(systemName: "chevron.up.chevron.down")
-                                        .font(.system(size: 8.5))
+                    // Claude Code inline controls: CC-Switch Profile + Model Switcher
+                    if ag.id == "claude" {
+                        if !ag.profiles.isEmpty {
+                            HStack(spacing: 6) {
+                                Text("CC-Switch 线路")
+                                    .font(.system(size: 10.5))
+                                    .foregroundColor(tokens.secondaryText)
+                                Spacer()
+                                NativeMenuButton(items: ag.profiles.map { prof in
+                                    let hostSub = prof.host.map { " (\($0.replacingOccurrences(of: "https://", with: "").replacingOccurrences(of: "http://", with: "")))" } ?? ""
+                                    return (title: "\(prof.name)\(hostSub)", checked: prof.isCurrent, action: { store.onApplyClaudeProfile?(prof.id) })
+                                }) {
+                                    HStack(spacing: 4) {
+                                        Text(ag.providerLabel ?? "切换配置档")
+                                            .font(.system(size: 10.5, weight: .medium))
+                                            .lineLimit(1)
+                                        Image(systemName: "chevron.up.chevron.down")
+                                            .font(.system(size: 8.5))
+                                    }
+                                    .foregroundColor(tokens.primaryText)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(tokens.pillFill))
                                 }
-                                .foregroundColor(tokens.primaryText)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(tokens.pillFill))
+                            }
+                        }
+
+                        if !ag.modelChoices.isEmpty {
+                            HStack(spacing: 6) {
+                                Text("默认模型")
+                                    .font(.system(size: 10.5))
+                                    .foregroundColor(tokens.secondaryText)
+                                Spacer()
+                                NativeMenuButton(items: ag.modelChoices.map { mdl in
+                                    (title: mdl, checked: ag.activeModel == mdl, action: { store.onSetClaudeModel?(mdl) })
+                                }) {
+                                    HStack(spacing: 4) {
+                                        Text(ag.activeModel ?? "选择模型")
+                                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                            .lineLimit(1)
+                                        Image(systemName: "chevron.up.chevron.down")
+                                            .font(.system(size: 8.5))
+                                    }
+                                    .foregroundColor(tokens.primaryText)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(tokens.pillFill))
+                                }
                             }
                         }
                     }
@@ -557,19 +626,46 @@ struct AgentHubView: View {
 
                         Spacer(minLength: 4)
 
+                        let states = mcp.agentStates ?? mcp.agents.map {
+                            MCPAgentState(agent: $0, enabled: mcp.enabled, toggleable: $0 == "OpenCode" && mcp.opencodeToggleable)
+                        }
                         HStack(spacing: 4) {
-                            ForEach(mcp.agents, id: \.self) { ag in
-                                miniPill(ag)
-                            }
-                            if mcp.opencodeToggleable && !QuotaStore.isPreviewing {
-                                Toggle("", isOn: Binding(
-                                    get: { mcp.opencodeEnabled },
-                                    set: { store.onToggleOpenCodeMCP?(mcp.name, $0) }
-                                ))
-                                .labelsHidden()
-                                .toggleStyle(.switch)
-                                .controlSize(.mini)
-                                .help("切换 OpenCode 中该 MCP 的启用状态")
+                            if states.count == 1, let st = states.first {
+                                miniPill(st.agent)
+                                if st.toggleable && !QuotaStore.isPreviewing {
+                                    Toggle("", isOn: Binding(
+                                        get: { st.enabled },
+                                        set: { store.onToggleMCP?(st.agent, mcp.name, $0) }
+                                    ))
+                                    .labelsHidden()
+                                    .toggleStyle(.switch)
+                                    .controlSize(.mini)
+                                    .help("切换 \(st.agent) 中该 MCP 的启用状态")
+                                }
+                            } else {
+                                ForEach(states) { st in
+                                    if st.toggleable && !QuotaStore.isPreviewing {
+                                        Button {
+                                            store.onToggleMCP?(st.agent, mcp.name, !st.enabled)
+                                        } label: {
+                                            HStack(spacing: 3) {
+                                                Circle()
+                                                    .fill(st.enabled ? Color.green : tokens.tertiaryText.opacity(0.4))
+                                                    .frame(width: 4.5, height: 4.5)
+                                                Text(st.agent)
+                                                    .font(.system(size: 9, weight: .medium))
+                                                    .foregroundColor(st.enabled ? tokens.primaryText : tokens.tertiaryText)
+                                            }
+                                            .padding(.horizontal, 5.5)
+                                            .padding(.vertical, 2)
+                                            .background(Capsule().fill(st.enabled ? tokens.pillActiveFill : tokens.pillFill))
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help("点击切换 \(st.agent) 中的 \(mcp.name)")
+                                    } else {
+                                        miniPill(st.agent)
+                                    }
+                                }
                             }
                         }
                     }
@@ -584,18 +680,40 @@ struct AgentHubView: View {
 
     private func skillsListView(_ skills: [SkillEntry], maxHeight: CGFloat) -> some View {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let filtered = q.isEmpty ? skills : skills.filter {
-            $0.name.lowercased().contains(q) || $0.description.lowercased().contains(q) || $0.source.lowercased().contains(q)
+        let filtered = skills.filter { sk in
+            let srcMatch = skillSourceFilter == "全部" || sk.source.lowercased() == skillSourceFilter.lowercased()
+            let txtMatch = q.isEmpty || sk.name.lowercased().contains(q) || sk.description.lowercased().contains(q) || sk.source.lowercased().contains(q)
+            return srcMatch && txtMatch
         }
-        let cap = QuotaStore.isPreviewing ? 16 : 60
+        let cap = QuotaStore.isPreviewing ? 16 : 80
 
         return VStack(spacing: 6) {
+            if !QuotaStore.isPreviewing {
+                HStack(spacing: 4) {
+                    ForEach(["全部", "Shared", "Codex", "Claude", "OpenCode"], id: \.self) { src in
+                        let active = skillSourceFilter == src
+                        Button {
+                            skillSourceFilter = src
+                        } label: {
+                            Text(src == "OpenCode" ? "OC" : src)
+                                .font(.system(size: 9.5, weight: active ? .semibold : .regular))
+                                .foregroundColor(active ? tokens.primaryText : tokens.secondaryText)
+                                .padding(.horizontal, 6.5)
+                                .padding(.vertical, 2.5)
+                                .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(active ? tokens.pillActiveFill : tokens.pillFill.opacity(0.65)))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+
             if !wide && !QuotaStore.isPreviewing {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 10))
                         .foregroundColor(tokens.tertiaryText)
-                    TextField("搜索 \(skills.count) 个本地 Skills...", text: $searchText)
+                    TextField("搜索 \(filtered.count) 个本地 Skills...", text: $searchText)
                         .textFieldStyle(.plain)
                         .font(.system(size: 11))
                 }
@@ -673,6 +791,19 @@ struct AgentHubView: View {
                         Text(t.running ? "运行中" : "未启动")
                             .font(.system(size: 9.5, weight: .medium))
                             .foregroundColor(t.running ? .green : tokens.tertiaryText)
+                        if !t.label.lowercased().contains("quotapulse") && !QuotaStore.isPreviewing {
+                            Button {
+                                store.onControlTunnel?(t.label, t.running ? "stop" : "start")
+                            } label: {
+                                Image(systemName: t.running ? "stop.fill" : "play.fill")
+                                    .font(.system(size: 8))
+                                    .foregroundColor(tokens.secondaryText)
+                                    .frame(width: 18, height: 18)
+                                    .background(RoundedRectangle(cornerRadius: 4.5, style: .continuous).fill(tokens.pillFill))
+                            }
+                            .buttonStyle(.plain)
+                            .help(t.running ? "停止服务" : "启动服务")
+                        }
                     }
                 }
             }
@@ -707,6 +838,19 @@ struct AgentHubView: View {
                         Text(t.running ? "UP" : "OFF")
                             .font(.system(size: 9, weight: .bold, design: .monospaced))
                             .foregroundColor(t.running ? .green : tokens.tertiaryText)
+                        if !t.label.lowercased().contains("quotapulse") && !QuotaStore.isPreviewing {
+                            Button {
+                                store.onControlTunnel?(t.label, t.running ? "stop" : "start")
+                            } label: {
+                                Image(systemName: t.running ? "stop.fill" : "play.fill")
+                                    .font(.system(size: 8.5))
+                                    .foregroundColor(tokens.secondaryText)
+                                    .frame(width: 20, height: 20)
+                                    .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(tokens.pillFill))
+                            }
+                            .buttonStyle(.plain)
+                            .help(t.running ? "停止 \(t.shortName)" : "启动 \(t.shortName)")
+                        }
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 7)

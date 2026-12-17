@@ -1,5 +1,25 @@
 # Changelog
 
+## v3.2.0 — 2026-12-17
+
+### Performance & Smoothness
+- **120× faster raw usage backfill**: Added two-tier `mtime_ns + size` memoization (`t3_rates_cache.json` and `t3_raw_memo.json`), cutting idle `read_t3_usage_summary()` CPU time from ~640 ms to ~5 ms and eliminating 21 MB JSON re-parses on every poll cycle.
+- **120fps Canvas Heatmap**: Replaced 140 individual SwiftUI cell views with a single hardware-accelerated `Canvas` + continuous coordinate hover tracking (`onContinuousHover`), eliminating cell-gap hover flicker and layout churn.
+- **Scoped 30s Clock Ticker**: Isolated `QuotaClock` from `QuotaStore` so countdown updates only re-render small text badges rather than charts, heatmaps, and agent lists.
+- **Stutter-free Spinner & Bounded Scrollable Popover**: Replaced `.repeatForever` toggle hacks with monotonic `TimelineView(.animation)` while refreshing, pinned the header/tab switcher above a bounded `ScrollView`, and coalesced overlapping extra-provider refresh requests.
+- **Clean Process Tree Teardown**: Collector subprocesses (`agy`, `codex`, `codexbar`) are registered and cleanly terminated on `SIGTERM`/watchdog timeout, leaving zero orphan processes.
+
+### UI & Command Center Upgrades
+- **2-Column Pro Command Center Quota Grid**: Wide window displays all provider cards side-by-side with embedded 24h sparklines, sub-windows, cache hit rates, and quick KPI tiles, plus native shortcuts (`⌘1`–`⌘5`, `⌘R`, `⌘,`, `⇧⌘C`).
+- **Interactive 24h Sparkline Scrubber**: Hover along any provider's 24h sparkline to scrub exact timestamp and remaining %; `history.jsonl` now tags active `headlineWindowId` and uses net cycle depletion so window switches/micro-replenishments never produce fake plunges.
+- **Disambiguated Menu Bar Badges**: Extra providers use distinct 2-character tags (`CL` Claude, `CU` Cursor, `CP` Copilot, `GM` Gemini, etc.) with dynamic column widths so `Codex` (`C`) and `Claude` (`CL`) never collide.
+
+### Functional Completeness
+- **Time-Scoped Model Analytics**: Top Models leaderboard now switches between `今日 / 7日 / 30日`, daily chart hover displays per-provider cost breakdown, and cache hit rate is surfaced for Codex and AGY as well as OpenCode.
+- **System-Proxy-Aware Endpoint Probing**: Reads macOS `scutil --proxy` / `HTTPS_PROXY` and probes remote endpoints via HTTP `CONNECT`, fixing false "代理离线" badges on Codex (`api.openai.com`) and OpenCode.
+- **Full Multi-Agent Controls**: Added dynamic Codex model discovery (`models_cache.json`), Codex CC-Switch profile switching (preserving `[mcp_servers]`/`[plugins]`/`[projects]`), Claude Code model switching, truthful CC-Switch active-profile matching (clearing stale `model` overrides), unified MCP toggles across OpenCode + Codex + T3 Code, Skills source filters, and safe LaunchAgent start/stop controls.
+- **Configurable Alerts & Web Sync**: Added customizable low-quota alert thresholds (`≤10% / 15% / 20% / 25%`), desktop widget click-to-open, dynamic widget multi-provider sizing, and updated `ui/dashboard.html`, CLI, and MCP server to v3.2.
+
 ## v3.1.0 — 2026-12-17
 
 ### Live Analytics

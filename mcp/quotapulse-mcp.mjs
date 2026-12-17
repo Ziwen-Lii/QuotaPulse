@@ -75,7 +75,7 @@ function compactSnapshot(snap) {
 }
 
 function formatTextSummary(snap) {
-  const lines = [`QuotaPulse 3.1 快照 (${snap.collectedAt})`];
+  const lines = [`QuotaPulse 3.2 快照 (${snap.collectedAt})`];
   if (snap.recommendation?.headline) {
     const c = snap.recommendation.caution ? ` | ⚠ ${snap.recommendation.caution}` : "";
     lines.push(`★ ${snap.recommendation.headline}${c}`);
@@ -97,7 +97,8 @@ function formatTextSummary(snap) {
   if (t3?.available) {
     const hm = t3.heatmap;
     const streak = hm ? ` | 活跃 ${hm.activeDays}天 · 连续 ${hm.currentStreak}天` : "";
-    lines.push(`\n• T3 Code 本地统计: 今日 $${t3.today.costUsd.toFixed(2)} | 7日 $${t3.last7d.costUsd.toFixed(2)} | 7日缓存节省 $${t3.last7d.cacheSavingsUsd.toFixed(2)}${streak}`);
+    const m30 = t3.last30d ? ` | 30日 $${t3.last30d.costUsd.toFixed(0)}` : "";
+    lines.push(`\n• T3 Code 本地统计: 今日 $${t3.today.costUsd.toFixed(2)} | 7日 $${t3.last7d.costUsd.toFixed(2)}${m30} | 7日缓存节省 $${t3.last7d.cacheSavingsUsd.toFixed(2)}${streak}`);
   }
   return lines.join("\n");
 }
@@ -188,7 +189,7 @@ rl.on("line", async (line) => {
       id,
       result: {
         protocolVersion: "2024-11-05",
-        serverInfo: { name: "quotapulse", version: "1.1.0" },
+        serverInfo: { name: "quotapulse", version: "3.2.0" },
         capabilities: { tools: {} },
       },
     });

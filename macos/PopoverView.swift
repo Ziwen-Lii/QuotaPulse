@@ -89,6 +89,31 @@ struct SmartAdvisorBanner: View {
 // Main Menu Bar Popover (Clean, Restrained, 3-Tab AI Command Hub)
 // ============================================================================
 
+struct SyncStatusLineView: View {
+    @ObservedObject var store: QuotaStore
+    @ObservedObject var clock: QuotaClock
+    let tokens: SurfaceTokens
+
+    var body: some View {
+        if let toast = store.toastMessage {
+            Text(toast)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundColor(.green)
+                .lineLimit(1)
+        } else {
+            Text(
+                store.lastCopyNotice
+                    ? "已复制额度摘要"
+                    : (store.isRefreshing
+                        ? "正在同步本地额度..."
+                        : QPFormat.relativeSync(store.snapshot?.collectedEpochMs, now: clock.now))
+            )
+            .font(.system(size: 10.5, weight: .regular))
+            .foregroundColor(store.lastCopyNotice ? .green : tokens.tertiaryText)
+        }
+    }
+}
+
 struct PopoverRootView: View {
     @ObservedObject var store: QuotaStore
     @Environment(\.colorScheme) private var systemScheme
@@ -111,23 +136,29 @@ struct PopoverRootView: View {
 
             if store.showSettings {
                 SettingsDrawerView(store: store, tokens: tokens)
-                    .transition(.asymmetric(
-                        insertion: .move(edge: .trailing).combined(with: .opacity),
-                        removal: .move(edge: .trailing).combined(with: .opacity)
-                    ))
+                    .transition(.opacity)
             } else {
                 mainDashboard
-                    .transition(.asymmetric(
-                        insertion: .move(edge: .leading).combined(with: .opacity),
-                        removal: .move(edge: .leading).combined(with: .opacity)
-                    ))
+                    .transition(.opacity)
             }
         }
-        .frame(width: 374)
+        .frame(width: 378)
         .preferredColorScheme(store.style.preferredColorScheme)
     }
 
     // MARK: - Main Popover Canvas
+
+    @ViewBuilder
+    private func scrollWrap<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        if QuotaStore.isPreviewing {
+            content()
+        } else {
+            ScrollView(.vertical, showsIndicators: false) {
+                content()
+            }
+            .frame(maxHeight: 590)
+        }
+    }
 
     private var mainDashboard: some View {
         VStack(spacing: 10) {
@@ -137,16 +168,7 @@ struct PopoverRootView: View {
                     Text("QuotaPulse")
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundColor(tokens.primaryText)
-                    if let toast = store.toastMessage {
-                        Text(toast)
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundColor(.green)
-                            .lineLimit(1)
-                    } else {
-                        Text(store.lastCopyNotice ? "已复制额度摘要" : (store.isRefreshing ? "正在同步本地额度..." : QPFormat.relativeSync(store.snapshot?.collectedEpochMs, now: store.nowTick)))
-                            .font(.system(size: 10.5, weight: .regular))
-                            .foregroundColor(store.lastCopyNotice ? .green : tokens.tertiaryText)
-                    }
+                    SyncStatusLineView(store: store, clock: store.clock, tokens: tokens)
                 }
 
                 Spacer()
@@ -190,7 +212,7 @@ struct PopoverRootView: View {
                         spinning: false,
                         helpText: "外观、平台接入与偏好设置"
                     ) {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                        withAnimation(.easeInOut(duration: 0.16)) {
                             store.showSettings = true
                         }
                     }
@@ -223,14 +245,16 @@ struct PopoverRootView: View {
             .padding(2.5)
             .background(RoundedRectangle(cornerRadius: 8.5, style: .continuous).fill(tokens.pillFill))
 
-            // Active Tab Body
-            switch store.activeTab {
-            case .quota:
-                quotaTabBody
-            case .analytics:
-                AnalyticsView(store: store, tokens: tokens, wide: false)
-            case .agents:
-                AgentHubView(store: store, tokens: tokens, wide: false)
+            // Active Tab Body (scrollable when expanded or many extra providers)
+            scrollWrap {
+                switch store.activeTab {
+                case .quota:
+                    quotaTabBody
+                case .analytics:
+                    AnalyticsView(store: store, tokens: tokens, wide: false)
+                case .agents:
+                    AgentHubView(store: store, tokens: tokens, wide: false)
+                }
             }
         }
         .padding(.horizontal, 14)
@@ -266,10 +290,11 @@ struct PopoverRootView: View {
                         ProviderRowView(
                             provider: prov,
                             store: store,
+                            clock: store.clock,
                             tokens: tokens,
                             isExpanded: store.expandedProviderID == prov.id
                         ) {
-                            withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                            withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
                                 store.expandedProviderID = (store.expandedProviderID == prov.id) ? nil : prov.id
                             }
                         }
@@ -317,11 +342,13 @@ struct PopoverRootView: View {
 struct ProviderRowView: View {
     let provider: ProviderQuota
     @ObservedObject var store: QuotaStore
+    @ObservedObject var clock: QuotaClock
     let tokens: SurfaceTokens
     let isExpanded: Bool
     let onTap: () -> Void
 
     @State private var isHovered = false
+    @State private var hoveredSparkPoint: HistoryPoint? = nil
 
     private func pacePosition(_ win: QuotaWindow?) -> Double? {
         guard let exp = win?.pace?.expectedUsedPercent else { return nil }
@@ -332,7 +359,7 @@ struct ProviderRowView: View {
     private var secondarySignalText: (text: String, isWarning: Bool)? {
         if provider.id == "codex" {
             if let count = provider.extras?.resetCreditsCount, count > 0 {
-                if let hrs = QPFormat.hoursUntil(provider.extras?.nextResetCreditExpiresAt, now: store.nowTick), hrs > 0, hrs < 36 {
+                if let hrs = QPFormat.hoursUntil(provider.extras?.nextResetCreditExpiresAt, now: clock.now), hrs > 0, hrs < 36 {
                     return ("\(count)次免费重置 · \(Int(ceil(hrs)))h后过期", true)
                 }
                 return ("\(count)次免费重置可用", false)
@@ -355,6 +382,10 @@ struct ProviderRowView: View {
             if !parts.isEmpty {
                 return (parts.joined(separator: " · "), false)
             }
+        }
+        if let sec = provider.secondaryWindow, let v = store.metricValue(sec) {
+            let short = sec.label.replacingOccurrences(of: "窗口", with: "").replacingOccurrences(of: "额度", with: "")
+            return ("\(short) \(Int(round(v)))%", false)
         }
         return nil
     }
@@ -411,7 +442,7 @@ struct ProviderRowView: View {
                     HStack(spacing: 6) {
                         if let head = head {
                             let shortLabel = head.label.replacingOccurrences(of: "Gemini · ", with: "")
-                            Text("\(shortLabel) · \(QPFormat.resetDescription(head.resetsAt, now: store.nowTick))")
+                            Text("\(shortLabel) · \(QPFormat.resetDescription(head.resetsAt, now: clock.now))")
                                 .font(.system(size: 10.5).monospacedDigit())
                                 .foregroundColor(tokens.secondaryText)
                         } else if let err = provider.error {
@@ -442,10 +473,27 @@ struct ProviderRowView: View {
             // Progressive disclosure detail drawer
             if isExpanded {
                 VStack(alignment: .leading, spacing: 8) {
-                    if let acct = provider.account, !acct.isEmpty {
-                        Text(QuotaStore.isPreviewing ? QPFormat.maskEmail(acct) : acct)
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundColor(tokens.tertiaryText)
+                    if (provider.account != nil && !(provider.account?.isEmpty ?? true)) || !provider.source.isEmpty {
+                        HStack(spacing: 6) {
+                            if let acct = provider.account, !acct.isEmpty {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "person.crop.circle")
+                                        .font(.system(size: 9.5))
+                                    Text(QuotaStore.isPreviewing ? QPFormat.maskEmail(acct) : acct)
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                                .foregroundColor(tokens.secondaryText)
+                            }
+                            Spacer(minLength: 4)
+                            Text(provider.source)
+                                .font(.system(size: 9, weight: .medium, design: .monospaced))
+                                .foregroundColor(tokens.tertiaryText)
+                                .padding(.horizontal, 5.5)
+                                .padding(.vertical, 1.5)
+                                .background(Capsule().fill(tokens.pillFill))
+                        }
                     }
 
                     if provider.windows.count > 1 {
@@ -459,7 +507,7 @@ struct ProviderRowView: View {
                                         .foregroundColor(tokens.secondaryText)
                                     Spacer()
                                     if w.resetsAt != nil {
-                                        Text(QPFormat.countdown(w.resetsAt, now: store.nowTick))
+                                        Text(QPFormat.countdown(w.resetsAt, now: clock.now))
                                             .font(.system(size: 10).monospacedDigit())
                                             .foregroundColor(tokens.tertiaryText)
                                     }
@@ -500,33 +548,39 @@ struct ProviderRowView: View {
                         }
                     }
 
-                    // Rolling 24h history sparkline + recent burn rate / ETA
+                    // Rolling 24h history sparkline + interactive crosshair scrubber
                     if let trend = store.snapshot?.historyTrend?[provider.id], !trend.points.isEmpty {
                         historyTrendRow(trend: trend, color: color)
                     }
 
-                    // Subtle provider-specific telemetry footer
-                    HStack(spacing: 10) {
+                    // Subtle provider-specific telemetry footer (including cache hit rate for all providers)
+                    let hitRate = provider.t3Usage?.last7d?.cacheHitRate ?? provider.extras?.cacheHitRate
+                    HStack(spacing: 8) {
                         if let t0 = provider.t3Usage?.today, t0.tokens > 0 {
-                            Text("今日 \(QPFormat.tokens(t0.tokens)) · \(QPFormat.usd(t0.costUsd))")
+                            Text("今日 \(QPFormat.tokens(t0.tokens))/\(QPFormat.usd(t0.costUsd))")
                                 .font(.system(size: 10).monospacedDigit())
                                 .foregroundColor(tokens.tertiaryText)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                         if let t7 = provider.t3Usage?.last7d, t7.tokens > 0 {
-                            Text("7日 \(QPFormat.tokens(t7.tokens)) · \(QPFormat.usd(t7.costUsd))")
+                            Text("7日 \(QPFormat.tokens(t7.tokens))/\(QPFormat.usd(t7.costUsd))")
                                 .font(.system(size: 10).monospacedDigit())
                                 .foregroundColor(tokens.tertiaryText)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
-                        if let hit = provider.extras?.cacheHitRate {
-                            Text("缓存命中 \(String(format: "%.1f%%", hit))")
+                        if let hit = hitRate {
+                            Text("缓存 \(String(format: "%.0f%%", hit))")
                                 .font(.system(size: 10).monospacedDigit())
                                 .foregroundColor(tokens.tertiaryText)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
+                        Spacer(minLength: 2)
                         if let top = provider.extras?.topModels?.first {
                             Text(top.model.replacingOccurrences(of: "opencode-go/", with: ""))
-                                .font(.system(size: 10, design: .monospaced))
+                                .font(.system(size: 9.5, design: .monospaced))
                                 .foregroundColor(tokens.tertiaryText)
                                 .lineLimit(1)
+                                .truncationMode(.tail)
                         }
                     }
                     .padding(.top, 1)
@@ -549,7 +603,12 @@ struct ProviderRowView: View {
                 Image(systemName: "chart.xyaxis.line")
                     .font(.system(size: 10))
                     .foregroundColor(tokens.secondaryText)
-                if ready {
+                if let hp = hoveredSparkPoint {
+                    let timeStr = Self.sparkTimeFmt.string(from: Date(timeIntervalSince1970: hp.t / 1000.0))
+                    Text("\(timeStr) · 剩余 \(String(format: "%.1f%%", hp.v))")
+                        .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                        .foregroundColor(tokens.primaryText)
+                } else if ready {
                     Text("近 \(formatSpan(span)) 消耗 \(String(format: "%.1f", burn))%")
                         .font(.system(size: 10.5).monospacedDigit())
                         .foregroundColor(tokens.secondaryText)
@@ -569,10 +628,16 @@ struct ProviderRowView: View {
                 }
                 Spacer(minLength: 2)
             }
-            QuotaSparkline(points: trend.points, color: color, height: 26)
+            QuotaSparkline(points: trend.points, color: color, height: 28, hoveredPoint: $hoveredSparkPoint)
         }
         .padding(.top, 1)
     }
+
+    private static let sparkTimeFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
 
     private func formatSpan(_ hours: Double) -> String {
         if hours >= 1 { return String(format: "%.1f小时", hours) }
@@ -601,10 +666,11 @@ struct QuotaSparkline: View {
     let points: [HistoryPoint]
     let color: Color
     var height: CGFloat = 26
+    var hoveredPoint: Binding<HistoryPoint?> = .constant(nil)
 
     var body: some View {
         GeometryReader { geo in
-            let w = geo.size.width
+            let w = max(1, geo.size.width)
             let h = geo.size.height
             let vals = points.map(\.v)
             let minV = max(0.0, (vals.min() ?? 0.0) - 2.0)
@@ -617,6 +683,9 @@ struct QuotaSparkline: View {
                 let x = points.count == 1 ? w : w * CGFloat((p.t - firstT) / timeSpan)
                 let y = h - CGFloat((p.v - minV) / span) * (h - 6) - 3
                 return CGPoint(x: x, y: y)
+            }
+            let activeIdx: Int? = hoveredPoint.wrappedValue.flatMap { hp in
+                points.firstIndex(where: { $0.t == hp.t })
             }
 
             ZStack {
@@ -641,11 +710,40 @@ struct QuotaSparkline: View {
                     }
                     .stroke(color, style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
                 }
-                if let last = coords.last {
+                if let ai = activeIdx, ai < coords.count {
+                    Path { path in
+                        path.move(to: CGPoint(x: coords[ai].x, y: 0))
+                        path.addLine(to: CGPoint(x: coords[ai].x, y: h))
+                    }
+                    .stroke(color.opacity(0.45), style: StrokeStyle(lineWidth: 1, dash: [2, 2]))
+
+                    Circle()
+                        .fill(color)
+                        .frame(width: 6.5, height: 6.5)
+                        .overlay(Circle().stroke(Color.white.opacity(0.9), lineWidth: 1.2))
+                        .position(coords[ai])
+                } else if let last = coords.last {
                     Circle()
                         .fill(color)
                         .frame(width: 5, height: 5)
                         .position(last)
+                }
+            }
+            .contentShape(Rectangle())
+            .onContinuousHover { phase in
+                guard !points.isEmpty else { return }
+                switch phase {
+                case .active(let loc):
+                    let frac = max(0, min(1, Double(loc.x / w)))
+                    let targetT = firstT + frac * timeSpan
+                    let nearest = points.min(by: { abs($0.t - targetT) < abs($1.t - targetT) })
+                    if hoveredPoint.wrappedValue?.t != nearest?.t {
+                        hoveredPoint.wrappedValue = nearest
+                    }
+                case .ended:
+                    if hoveredPoint.wrappedValue != nil {
+                        hoveredPoint.wrappedValue = nil
+                    }
                 }
             }
         }
@@ -654,7 +752,7 @@ struct QuotaSparkline: View {
 }
 
 // ============================================================================
-// Quiet Native macOS Icon Button
+// Quiet Native macOS Icon Button (Stutter-Free Monotonic Spin)
 // ============================================================================
 
 struct QuietIconButton: View {
@@ -669,16 +767,26 @@ struct QuietIconButton: View {
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundColor(active ? tokens.primaryText : (hovered ? tokens.primaryText : tokens.secondaryText))
-                .rotationEffect(.degrees(spinning ? 360 : 0))
-                .animation(spinning ? .linear(duration: 0.9).repeatForever(autoreverses: false) : .default, value: spinning)
-                .frame(width: 26, height: 26)
-                .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(active ? tokens.pillActiveFill : (hovered ? tokens.pillFill : Color.clear))
-                )
+            Group {
+                if spinning {
+                    TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { ctx in
+                        let deg = (ctx.date.timeIntervalSinceReferenceDate * 340.0).truncatingRemainder(dividingBy: 360.0)
+                        Image(systemName: symbol)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(tokens.primaryText)
+                            .rotationEffect(.degrees(deg))
+                    }
+                } else {
+                    Image(systemName: symbol)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(active ? tokens.primaryText : (hovered ? tokens.primaryText : tokens.secondaryText))
+                }
+            }
+            .frame(width: 26, height: 26)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(active ? tokens.pillActiveFill : (hovered ? tokens.pillFill : Color.clear))
+            )
         }
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
@@ -749,6 +857,7 @@ struct SettingsDrawerView: View {
             .padding(3)
             .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(tokens.pillFill))
 
+            settingsScrollWrap {
             if tab == 0 {
                 VStack(spacing: 11) {
                     // 1. Appearance Style (2x2 visual swatch grid)
@@ -967,12 +1076,30 @@ struct SettingsDrawerView: View {
                             }
 
                             Toggle(isOn: $store.lowQuotaAlertsEnabled) {
-                                Text("低额度（≤15%）与重置券过期提醒")
+                                Text("低额度与重置券过期系统通知")
                                     .font(.system(size: 11.5))
                                     .foregroundColor(tokens.primaryText)
                             }
                             .toggleStyle(.switch)
                             .controlSize(.small)
+
+                            if store.lowQuotaAlertsEnabled {
+                                HStack {
+                                    Text("提醒阈值")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(tokens.secondaryText)
+                                    Spacer()
+                                    HStack(spacing: 2) {
+                                        ForEach([10, 15, 20, 25], id: \.self) { th in
+                                            segChoice("≤\(th)%", active: store.lowQuotaThreshold == th) {
+                                                store.lowQuotaThreshold = th
+                                            }
+                                        }
+                                    }
+                                    .padding(2)
+                                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(tokens.pillFill))
+                                }
+                            }
 
                             Toggle(isOn: $store.launchAtLogin) {
                                 Text("登录 macOS 时自动启动")
@@ -984,15 +1111,51 @@ struct SettingsDrawerView: View {
                         }
                     }
 
-                    // Modular heatmap toggle
-                    settingsGroup("主面板模块") {
-                        Toggle(isOn: $store.showHeatmapInPopover) {
-                            Text("主面板显示 GitHub 每日热力图")
-                                .font(.system(size: 11.5))
-                                .foregroundColor(tokens.primaryText)
+                    // Modular heatmap toggle & diagnostics
+                    settingsGroup("主面板与诊断") {
+                        VStack(spacing: 8) {
+                            Toggle(isOn: $store.showHeatmapInPopover) {
+                                Text("主面板显示 GitHub 每日热力图")
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(tokens.primaryText)
+                            }
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+
+                            HStack(spacing: 6) {
+                                if let ms = store.snapshot?.durationMs {
+                                    Text("上次采集 \(String(format: "%.1fs", Double(ms) / 1000.0))")
+                                        .font(.system(size: 10).monospacedDigit())
+                                        .foregroundColor(tokens.tertiaryText)
+                                }
+                                Spacer()
+                                Button {
+                                    store.onTestNotification?()
+                                } label: {
+                                    Text("测试通知")
+                                        .font(.system(size: 10, weight: .medium))
+                                        .foregroundColor(tokens.secondaryText)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 3)
+                                        .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(tokens.pillFill))
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    let bdir = FileManager.default.homeDirectoryForCurrentUser
+                                        .appendingPathComponent(".cache/quotapulse/config-backups").path
+                                    store.onOpenPath?(bdir, false)
+                                } label: {
+                                    Text("配置备份")
+                                        .font(.system(size: 10, weight: .medium))
+                                        .foregroundColor(tokens.secondaryText)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 3)
+                                        .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(tokens.pillFill))
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
                     }
                 }
             } else {
@@ -1042,9 +1205,22 @@ struct SettingsDrawerView: View {
                     }
                 }
             }
+            }
         }
         .padding(.horizontal, embeddedInWindow ? 0 : 14)
         .padding(.vertical, embeddedInWindow ? 0 : 12)
+    }
+
+    @ViewBuilder
+    private func settingsScrollWrap<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        if embeddedInWindow || QuotaStore.isPreviewing {
+            content()
+        } else {
+            ScrollView(.vertical, showsIndicators: false) {
+                content()
+            }
+            .frame(maxHeight: 580)
+        }
     }
 
     private func tabButton(_ title: String, idx: Int) -> some View {

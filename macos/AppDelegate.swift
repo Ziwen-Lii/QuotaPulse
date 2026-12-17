@@ -41,9 +41,13 @@ final class QuotaPulseAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
     private var refreshTimer: Timer?
     private var tickTimer: Timer?
     private var wakeDebounceWork: DispatchWorkItem?
+    private var extraProvidersDebounce: DispatchWorkItem?
     private var lastCollectedEpochMs: Double = 0
     private var lastAutoResetRefreshAt: Date = .distantPast
     private var isSystemAsleep: Bool = false
+    private var pendingRefreshAfterCurrent: Bool = false
+    private var pendingRefreshUserInitiated: Bool = false
+    private var lastMenuBarSignature: String = ""
 
     private let collectorLock = NSLock()
     private var activeCollectorProcess: Process?
@@ -118,7 +122,7 @@ final class QuotaPulseAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
             syncDesktopWidget()
         }
 
-        triggerLiveRefresh(userInitiated: false)
+        triggerRefreshIfStale(maxAgeSec: 25, userInitiated: false)
         rescheduleRefreshTimer()
         updateTickTimerState()
         requestNotificationPermissionIfNeeded()
@@ -146,6 +150,7 @@ final class QuotaPulseAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
 
     func applicationWillTerminate(_ notification: Notification) {
         wakeDebounceWork?.cancel()
+        extraProvidersDebounce?.cancel()
         refreshTimer?.invalidate()
         tickTimer?.invalidate()
         terminateActiveCollector()
@@ -161,6 +166,7 @@ final class QuotaPulseAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
     @objc private func handleSystemSleep() {
         isSystemAsleep = true
         wakeDebounceWork?.cancel()
+        extraProvidersDebounce?.cancel()
         refreshTimer?.invalidate()
         refreshTimer = nil
         tickTimer?.invalidate()
@@ -225,6 +231,17 @@ final class QuotaPulseAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
         store.onLaunchAtLoginChanged = { [weak self] enabled in
             self?.setLaunchAtLogin(enabled)
         }
+        store.onExtraProvidersChanged = { [weak self] in
+            guard let self = self else { return }
+            self.renderMenuBar()
+            self.syncDesktopWidgetIfVisible()
+            self.extraProvidersDebounce?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                self?.triggerLiveRefresh(userInitiated: true)
+            }
+            self.extraProvidersDebounce = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: work)
+        }
         store.onRequestRefresh = { [weak self] in
             self?.triggerLiveRefresh(userInitiated: true)
         }
@@ -248,6 +265,12 @@ final class QuotaPulseAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
         store.onRequestOpenCommandCenter = { [weak self] section in
             self?.openCommandCenter(section: section)
         }
+        store.onRequestOpenPopover = { [weak self] in
+            guard let self = self, let btn = self.statusItem?.button else { return }
+            if self.popover?.isShown != true {
+                self.togglePopover(btn)
+            }
+        }
         store.onRequestScanAgents = { [weak self] ping in
             self?.scanAgents(ping: ping)
         }
@@ -257,11 +280,32 @@ final class QuotaPulseAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
         store.onSetCodexEffort = { [weak self] effort in
             self?.mutateAgentConfig(args: ["--set-codex-effort", effort], successMsg: "Codex 推理强度已设为 \(effort)")
         }
+        store.onSetClaudeModel = { [weak self] model in
+            self?.mutateAgentConfig(args: ["--set-claude-model", model], successMsg: "Claude 模型已切至 \(model)")
+        }
         store.onApplyClaudeProfile = { [weak self] pid in
             self?.mutateAgentConfig(args: ["--apply-claude-profile", pid], successMsg: "已切换 Claude Code 配置档")
         }
+        store.onApplyCodexProfile = { [weak self] pid in
+            self?.mutateAgentConfig(args: ["--apply-codex-profile", pid], successMsg: "已切换 Codex 配置档")
+        }
         store.onToggleOpenCodeMCP = { [weak self] name, enabled in
             self?.mutateAgentConfig(args: ["--toggle-opencode-mcp", name, enabled ? "true" : "false"], successMsg: "OpenCode MCP \(name) 已\(enabled ? "启用" : "停用")")
+        }
+        store.onToggleMCP = { [weak self] agent, name, enabled in
+            self?.mutateAgentConfig(args: ["--toggle-mcp", agent, name, enabled ? "true" : "false"], successMsg: "\(agent) MCP \(name) 已\(enabled ? "启用" : "停用")")
+        }
+        store.onControlTunnel = { [weak self] label, action in
+            let verb = action == "stop" ? "停止" : "启动"
+            self?.mutateAgentConfig(args: ["--tunnel-action", label, action], successMsg: "已\(verb)本地服务")
+        }
+        store.onTestNotification = { [weak self] in
+            self?.postSystemNotification(
+                id: "test.\(Int(Date().timeIntervalSince1970))",
+                title: "QuotaPulse 通知测试正常",
+                body: "当任意平台低于 ≤\(self?.store.lowQuotaThreshold ?? 15)% 或重置券临期时将及时提醒。"
+            )
+            self?.store.showToast("已发送测试系统通知")
         }
         store.onOpenPath = { path, reveal in
             let url = URL(fileURLWithPath: path)
@@ -313,6 +357,17 @@ final class QuotaPulseAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
     private func renderMenuBar() {
         guard let btn = statusItem?.button else { return }
         let items = store.visibleMenuSummary
+        let dark = isMenuBarDark()
+        let valSig = items.map { m -> String in
+            let v = store.showRemaining ? m.remainingPercent : m.usedPercent
+            let s = v.map { "\(Int(round($0)))" } ?? "--"
+            return "\(m.id):\(s)"
+        }.joined(separator: ",")
+        let sig = "\(store.menuBarFormat.rawValue)|\(store.showRemaining)|\(dark)|\(valSig)"
+        if sig == lastMenuBarSignature {
+            return
+        }
+        lastMenuBarSignature = sig
 
         if store.menuBarFormat == .iconOnly || items.isEmpty {
             btn.title = ""
@@ -343,9 +398,12 @@ final class QuotaPulseAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
         let sub = monochrome ? NSColor.labelColor.withAlphaComponent(0.62) : (dark ? NSColor(white: 0.72, alpha: 0.88) : NSColor(white: 0.36, alpha: 0.88))
         let track = monochrome ? NSColor.labelColor.withAlphaComponent(0.22) : (dark ? NSColor(white: 1.0, alpha: 0.22) : NSColor(white: 0.0, alpha: 0.15))
 
-        let colW: CGFloat = 41.0
         let gap: CGFloat = 6.0
-        let totalW = CGFloat(items.count) * colW + CGFloat(max(0, items.count - 1)) * gap + 4.0
+        let widths: [CGFloat] = items.map { m in
+            let tag = QPFormat.menuBarTag(for: m)
+            return tag.count > 1 ? 47.0 : 41.0
+        }
+        let totalW = widths.reduce(0, +) + CGFloat(max(0, items.count - 1)) * gap + 4.0
         let height: CGFloat = 20.0
 
         let img = NSImage(size: NSSize(width: totalW, height: height), flipped: false) { _ in
@@ -353,10 +411,11 @@ final class QuotaPulseAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
             let tagFont = NSFont.systemFont(ofSize: 8.5, weight: .semibold)
 
             var x: CGFloat = 2.0
-            for m in items {
+            for (idx, m) in items.enumerated() {
                 let raw = self.store.showRemaining ? m.remainingPercent : m.usedPercent
                 let pct = max(0, min(100, raw ?? 0))
                 let pctStr = raw.map { "\(Int(round($0)))" } ?? "--"
+                let tagChar = QPFormat.menuBarTag(for: m)
 
                 // Crisp vertical micro meter bar
                 let barRect = NSRect(x: x + 1, y: 4.0, width: 3.2, height: 12.0)
@@ -372,19 +431,13 @@ final class QuotaPulseAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
                 }
                 NSBezierPath(roundedRect: fillRect, xRadius: 1.6, yRadius: 1.6).fill()
 
-                let tagChar: String
-                switch m.id {
-                case "antigravity": tagChar = "A"
-                case "codex": tagChar = "C"
-                case "opencode": tagChar = "O"
-                default: tagChar = String(m.shortName.prefix(1)).uppercased()
-                }
                 NSAttributedString(string: tagChar, attributes: [.font: tagFont, .foregroundColor: sub])
                     .draw(at: NSPoint(x: x + 6.5, y: 5.0))
+                let numOffsetX: CGFloat = tagChar.count > 1 ? 21.0 : 15.0
                 NSAttributedString(string: pctStr, attributes: [.font: numFont, .foregroundColor: fg])
-                    .draw(at: NSPoint(x: x + 15.0, y: 3.6))
+                    .draw(at: NSPoint(x: x + numOffsetX, y: 3.6))
 
-                x += colW + gap
+                x += widths[idx] + gap
             }
             return true
         }
@@ -461,7 +514,7 @@ final class QuotaPulseAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
 
         let host = NSHostingController(rootView: CommandCenterRootView(store: store))
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 790, height: 560),
+            contentRect: NSRect(x: 0, y: 0, width: 820, height: 610),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -470,7 +523,7 @@ final class QuotaPulseAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
         win.titleVisibility = .hidden
         win.titlebarAppearsTransparent = true
         win.isMovableByWindowBackground = true
-        win.minSize = NSSize(width: 680, height: 480)
+        win.minSize = NSSize(width: 720, height: 500)
         win.contentViewController = host
         win.center()
         win.delegate = self
@@ -517,8 +570,20 @@ final class QuotaPulseAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
         return defaultWidgetOrigin(for: size)
     }
 
+    private func currentWidgetSize() -> NSSize {
+        let cap = store.widgetLayout == .pill ? 5 : 4
+        let count = max(1, min(cap, store.visibleProviders.count))
+        return DesktopWidgetRootView.panelSize(for: store.widgetLayout, providerCount: count)
+    }
+
+    private func syncDesktopWidgetIfVisible() {
+        if store.widgetVisible {
+            syncDesktopWidget()
+        }
+    }
+
     private func resetWidgetPosition() {
-        let size = store.widgetLayout.size
+        let size = currentWidgetSize()
         let origin = defaultWidgetOrigin(for: size)
         store.savedWidgetOrigin = origin
         if let panel = widgetPanel {
@@ -536,7 +601,7 @@ final class QuotaPulseAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
             return
         }
 
-        let targetSize = store.widgetLayout.size
+        let targetSize = currentWidgetSize()
         if let panel = widgetPanel {
             widgetVisual?.state = .active
             updateWidgetGeometry(panel: panel, size: targetSize)
@@ -850,10 +915,11 @@ final class QuotaPulseAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
         guard store.lowQuotaAlertsEnabled, Bundle.main.bundleIdentifier != nil else { return }
         let now = Date()
         var newlyNotified = false
+        let threshold = Double(store.lowQuotaThreshold)
 
         for p in snap.providers where !store.hiddenProviders.contains(p.id) {
-            if let head = p.headlineWindow, let rem = head.remainingPercent, rem <= 15.0 {
-                let tier = rem <= 5.0 ? "crit" : "low"
+            if let head = p.headlineWindow, let rem = head.remainingPercent, rem <= threshold {
+                let tier = rem <= 5.0 ? "crit" : "low\(store.lowQuotaThreshold)"
                 let resetKey = head.resetsAt ?? "none"
                 let key = "quota|\(p.id)|\(head.id)|\(resetKey)|\(tier)"
                 if !notifiedAlertKeys.contains(key) {
@@ -1068,8 +1134,16 @@ final class QuotaPulseAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
     }
 
     private func triggerLiveRefresh(userInitiated: Bool = false) {
-        guard !store.isRefreshing else { return }
+        if store.isRefreshing {
+            pendingRefreshAfterCurrent = true
+            if userInitiated {
+                pendingRefreshUserInitiated = true
+            }
+            return
+        }
         store.isRefreshing = true
+        pendingRefreshAfterCurrent = false
+        pendingRefreshUserInitiated = false
         let scriptPath = collectorScriptPath
         let hiddenList = store.hiddenProviders.sorted().joined(separator: ",")
         let extraList = store.enabledExtraProviders.sorted().joined(separator: ",")
@@ -1137,6 +1211,12 @@ final class QuotaPulseAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
                 if let d = resultData {
                     self.applySnapshotData(d, checkAlerts: true)
                 }
+                if self.pendingRefreshAfterCurrent {
+                    let ui = self.pendingRefreshUserInitiated
+                    self.pendingRefreshAfterCurrent = false
+                    self.pendingRefreshUserInitiated = false
+                    self.triggerLiveRefresh(userInitiated: ui)
+                }
             }
         }
     }
@@ -1147,6 +1227,7 @@ final class QuotaPulseAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
         store.snapshot = snap
         store.nowTick = Date()
         renderMenuBar()
+        syncDesktopWidgetIfVisible()
         if checkAlerts {
             checkAndSendAlerts(for: snap)
         }
@@ -1214,19 +1295,19 @@ final class QuotaPulseAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
 
         // 4. Command Center Window — Analytics Wide
         store.commandCenterSection = .analytics
-        snapshotView(CommandCenterRootView(store: store, disableScrollForSnapshot: true).frame(width: 790, height: 1120), name: "04_command_center_analytics", bg: Color(red: 0.10, green: 0.12, blue: 0.16), dark: true)
+        snapshotView(CommandCenterRootView(store: store, disableScrollForSnapshot: true).frame(width: 820, height: 1120), name: "04_command_center_analytics", bg: Color(red: 0.10, green: 0.12, blue: 0.16), dark: true)
 
-        // 5. Command Center Window — Quota Wide
+        // 5. Command Center Window — Quota Wide (2-column Pro Grid)
         store.commandCenterSection = .quota
-        snapshotView(CommandCenterRootView(store: store, disableScrollForSnapshot: true).frame(width: 790, height: 720), name: "05_command_center_quota", bg: Color(red: 0.10, green: 0.12, blue: 0.16), dark: true)
+        snapshotView(CommandCenterRootView(store: store, disableScrollForSnapshot: true).frame(width: 820, height: 840), name: "05_command_center_quota", bg: Color(red: 0.10, green: 0.12, blue: 0.16), dark: true)
 
         // 6. Command Center Window — Agents & Proxy Health
         store.commandCenterSection = .agents
-        snapshotView(CommandCenterRootView(store: store, disableScrollForSnapshot: true).frame(width: 790, height: 960), name: "06_command_center_agents", bg: Color(red: 0.10, green: 0.12, blue: 0.16), dark: true)
+        snapshotView(CommandCenterRootView(store: store, disableScrollForSnapshot: true).frame(width: 820, height: 1020), name: "06_command_center_agents", bg: Color(red: 0.10, green: 0.12, blue: 0.16), dark: true)
 
         // 7. Command Center Window — Unified MCP & Skills
         store.commandCenterSection = .mcpSkills
-        snapshotView(CommandCenterRootView(store: store, disableScrollForSnapshot: true).frame(width: 790, height: 820), name: "07_command_center_mcp_skills", bg: Color(red: 0.10, green: 0.12, blue: 0.16), dark: true)
+        snapshotView(CommandCenterRootView(store: store, disableScrollForSnapshot: true).frame(width: 820, height: 820), name: "07_command_center_mcp_skills", bg: Color(red: 0.10, green: 0.12, blue: 0.16), dark: true)
 
         // 8. Popover — Settings Drawer
         store.activeTab = .quota
@@ -1243,6 +1324,22 @@ final class QuotaPulseAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
         store.expandedProviderID = "opencode"
         snapshotView(PopoverRootView(store: store), name: "10_popover_expanded_opencode", bg: popBg, dark: true)
         store.expandedProviderID = nil
+
+        // 11. Light Mode (Alabaster) Popover QA
+        store.style = .alabaster
+        snapshotView(PopoverRootView(store: store), name: "11_popover_alabaster", bg: Color(red: 0.968, green: 0.964, blue: 0.952), dark: false)
+
+        // 12. Desktop Widgets (Medium / Pill / Large)
+        store.style = .liquidGlass
+        store.widgetLayout = .medium
+        snapshotView(DesktopWidgetRootView(store: store), name: "12_widget_medium", bg: popBg, dark: true)
+
+        store.widgetLayout = .pill
+        snapshotView(DesktopWidgetRootView(store: store), name: "13_widget_pill", bg: popBg, dark: true)
+
+        store.widgetLayout = .large
+        snapshotView(DesktopWidgetRootView(store: store), name: "14_widget_large", bg: popBg, dark: true)
+        store.widgetLayout = .medium
     }
 }
 

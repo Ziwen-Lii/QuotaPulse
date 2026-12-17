@@ -2,7 +2,7 @@
   <img src="docs/assets/icon.png" width="128" height="128" alt="QuotaPulse Icon" />
 </p>
 
-<h1 align="center">QuotaPulse 3.1</h1>
+<h1 align="center">QuotaPulse 3.2</h1>
 
 <p align="center">
   <strong>Native macOS AI Quota Monitor, Live Usage Analytics &amp; Multi-Agent Command Center</strong><br/>
@@ -21,9 +21,9 @@
 
 ## Why QuotaPulse?
 
-**QuotaPulse 3.1** unifies the best workflows of **CodexBar** (live quota bars & reset countdowns), **ccusage** (local token/cost/model analytics), **CC-Switch** (multi-agent provider & profile switching), and **GitHub Contribution Heatmaps** into a single ultra-lightweight native macOS menu bar app + morphable desktop widget + detached Command Center window.
+**QuotaPulse 3.2** unifies the best workflows of **CodexBar** (live quota bars & reset countdowns), **ccusage** (local token/cost/model analytics), **CC-Switch** (multi-agent provider & profile switching), and **GitHub Contribution Heatmaps** into a single ultra-lightweight native macOS menu bar app + morphable desktop widget + detached Command Center window.
 
-| Capability | QuotaPulse 3.1 | Typical Quota Bar | Config Switcher (Electron/Tauri) | CLI Analytics |
+| Capability | QuotaPulse 3.2 | Typical Quota Bar | Config Switcher (Electron/Tauri) | CLI Analytics |
 | :--- | :---: | :---: | :---: | :---: |
 | Pure Native SwiftUI + AppKit (~25 MB RAM, 0% idle CPU) | **Yes** | Yes | No | CLI only |
 | Real-Time Quotas + Pace ETA + Smart Routing Advisor | **Yes** | Partial | No | No |
@@ -73,41 +73,41 @@
 ## Core Features
 
 ### 1. Menu Bar & Real-Time Quotas (`额度` Tab + Floating Desktop Widgets)
-- **Apple-Native Menu Bar**: Defaults to crisp monochrome micro-bars that blend with macOS Wi-Fi & Battery indicators; switchable between `原生单色 / 彩色微条 / 紧凑数值 / 仅图标`.
+- **Apple-Native Menu Bar**: Defaults to crisp monochrome micro-bars that blend with macOS Wi-Fi & Battery indicators; switchable between `原生单色 / 彩色微条 / 紧凑数值 / 仅图标`, with collision-free 1–2 char badges across all extra providers (`C` Codex, `CL` Claude, `CU` Cursor, etc.).
 - **Correct Long-Window Headline**: Codex's fresh 5-hour window no longer masks the weekly/monthly allowance — headlines prioritize monthly → weekly → 5h, with the secondary window shown right beside it.
 - **Smart Routing Advisor**: Scores active providers by remaining headroom, burn pace (`willLastToReset`), and reset proximity — immediately recommending which agent to prioritize and flagging low quotas or expiring Codex reset credits. Pace ETA uses a minimum observation window so the first minutes after a reset never trigger false "burning too fast" warnings.
 - **Core + Extensible Multi-Provider Support**:
   - Core native collectors: **Antigravity (AGY)**, **Codex CLI**, **OpenCode Go**.
   - On-demand extra providers (via local `codexbar` CLI, zero overhead when disabled): **Claude Code**, **Cursor**, **GitHub Copilot**, **Gemini CLI**, **WorkBuddy**, **Kimi**, **DeepSeek**, **MiniMax**, **OpenRouter**, **Grok**, **Xiaomi MiMo**, **智谱 Z.AI**.
-- **Low-Quota System Notifications**: Native macOS notifications when remaining quota drops `<= 15%` / `<= 5%` or Codex free reset credits expire within 12h (deduplicated per reset cycle).
-- **3 Morphable Desktop Widgets**: Standard Card (`4×2`), Floating Dynamic Pill, and Full Heatmap Card — with desktop-layer pinning, always-on-top toggle, opacity slider, and multi-monitor off-screen protection.
+- **Configurable Low-Quota Alerts**: Native macOS notifications with configurable threshold (`≤10% / 15% / 20% / 25%`) plus 12h Codex free reset credit expiration warnings (deduplicated per reset cycle).
+- **3 Morphable Desktop Widgets**: Standard Card (`4×2`), Floating Dynamic Pill, and Full Heatmap Card — with click-to-open, desktop-layer pinning, always-on-top toggle, opacity slider, dynamic multi-provider sizing, and multi-monitor off-screen protection.
 
 ### 2. Live Local Usage & Cost Analytics (`分析` Tab & Command Center)
-- **Raw-Log Live Backfill**: T3 Code only rebuilds its usage summary when its own usage page is opened, which can leave local summaries days stale. QuotaPulse transparently detects a stale summary and aggregates T3's raw local caches (`usage-scan-cache-v18.json`, `usage-antigravity-cache-v1.json`, `usage-opencode-cache-v1.json`) directly — mirrored dedupe (including Antigravity's union-find key merge) and litellm pricing — then merges fresh days with the historical summary. A `LIVE` banner shows exactly how many days were backfilled.
-- **KPI Overview**: Today, 7-day, 30-day tokens & equivalent USD cost, plus **7-day cache savings USD & cache savings rate (%)**.
-- **7-Day Stacked Cost Chart**: Hover any day to inspect per-provider breakdown (`AGY / Codex / OC / 其他`).
-- **7-Day Top Models Leaderboard**: Proportional breakdown by model cost and token volume.
-- **GitHub Contribution Heatmap**: Up to 20 weeks, filterable by `All / AGY / Codex / OC` and `Tokens / $`, tracking active days & current/longest streaks.
+- **Memoized Raw-Log Live Backfill (~5 ms idle)**: T3 Code only rebuilds its usage summary when its own usage page is opened, which can leave local summaries days stale. QuotaPulse transparently detects a stale summary, aggregates T3's raw local caches (`usage-scan-cache-v18.json`, `usage-antigravity-cache-v1.json`, `usage-opencode-cache-v1.json`) using mirrored dedupe + litellm pricing, and memoizes parsed rate tables & per-day buckets by `(mtime_ns, size)` so idle cycles finish in ~5 ms. A `LIVE` banner shows exactly how many days were backfilled.
+- **KPI Overview**: Today, 7-day, 30-day tokens & equivalent USD cost, plus **7-day cache savings USD & cache savings rate (%)** and per-provider cache hit rates.
+- **7-Day Stacked Cost Chart**: Hover any day to inspect total + per-provider breakdown (`AGY / Codex / OC / 其他`).
+- **Time-Scoped Top Models Leaderboard**: Switch smoothly between `今日 / 7日 / 30日` proportional breakdowns.
+- **120fps Canvas GitHub Heatmap**: Up to 20 weeks rendered in a single hardware-accelerated SwiftUI `Canvas` with continuous flicker-free hover, filterable by `All / AGY / Codex / OC` and `Tokens / $`, tracking active days & current/longest streaks.
 
-### 3. 24h Quota History Trend (Sparkline + Burn ETA)
-- Every refresh appends a lightweight sample to `~/.cache/quotapulse/history.jsonl`; expanding any provider reveals a **24h sparkline**, recent consumption %, hourly burn rate, and an estimated time-to-empty.
-- Reset-aware: a jump back to 100% starts a new cycle, and sudden drops minutes apart (window/metric switches) restart the sample window instead of misreporting them as burn. ETA is highlighted when current pace would exhaust quota before the scheduled reset.
+### 3. 24h Quota History Trend (Interactive Sparkline + Burn ETA)
+- Every refresh appends a window-tagged sample to `~/.cache/quotapulse/history.jsonl`; expanding any provider (or viewing the 2-column Command Center grid) reveals a **24h sparkline** with continuous hover scrubbing (`HH:mm · %`), recent net consumption %, hourly burn rate, and estimated time-to-empty.
+- Window- & reset-aware: filters samples by `headlineWindowId` and cleanly restarts on resets or window switches instead of drawing misleading pre-switch drops.
 
 ### 4. Multi-Agent Config, Profile, MCP & Skills Hub (`Agents` Tab & Command Center)
 - **Safe Atomic Hot-Switching** (auto-backup to `~/.cache/quotapulse/config-backups/` before every write; **zero secrets ever logged, cached, or displayed**):
-  - **Codex CLI** (`~/.codex/config.toml`): Hot-switch default `model` and `model_reasoning_effort` (`low / med / high / xhigh / max`) with native NSMenu pickers.
-  - **Claude Code** (`~/.claude/settings.json` + `~/.cc-switch/cc-switch.db`): One-click CC-Switch profile switching + automatic localhost proxy TCP health & latency checks.
-  - **OpenCode / OpenChamber** (`~/.config/opencode/opencode.json`): Toggle MCP servers on/off directly.
-  - **T3 Code / Antigravity**: Inspect enabled provider instances and jump straight to config files.
-- **Resilient Hub Operations**: Scan / write subprocesses run with watchdogs (no stuck spinners), write mutations are serialized and surface the real error reason, and Node version-manager paths are discovered dynamically instead of hard-coded.
-- **Unified MCP & Skills Browser**: Aggregates MCP servers and installed Skills across T3 Code, Codex, Claude Code, OpenCode, and shared `~/.agents/skills` with instant search and one-click `SKILL.md` opening.
-- **Local Proxy / LaunchAgent Monitor**: Live `UP/OFF` status and bound ports for local AI tunnels and proxies.
+  - **Codex CLI** (`~/.codex/config.toml` + `models_cache.json`): Hot-switch dynamically discovered `model`, `model_reasoning_effort` (`low / med / high / xhigh / max`), and CC-Switch Codex profiles while preserving `[mcp_servers]`, `[plugins]`, and `[projects]`.
+  - **Claude Code** (`~/.claude/settings.json` + `~/.cc-switch/cc-switch.db`): Truthful CC-Switch profile switching (clearing stale model overrides) + default `model` switcher + system-proxy-aware endpoint checks.
+  - **Unified MCP Toggles**: Enable/disable MCP servers directly across **OpenCode**, **Codex**, and **T3 Code**.
+  - **T3 Code / Antigravity**: Inspect deduplicated enabled provider instances and jump straight to config files.
+- **System-Proxy-Aware Diagnostics**: Reads macOS `scutil --proxy` / `HTTPS_PROXY` and probes remote endpoints via HTTP `CONNECT` instead of mislabeling proxied APIs as offline.
+- **Unified MCP & Skills Browser**: Aggregates MCP servers and installed Skills across T3 Code, Codex, Claude Code, OpenCode, and shared `~/.agents/skills` with source filters, instant search, and one-click `SKILL.md` opening.
+- **Local Proxy / LaunchAgent Monitor**: Live `UP/OFF` status, bound ports, and one-click start/stop controls for local AI tunnels and proxies.
 
 ### 5. Built for Zero Lag & Low Power
 - **Sleep/Wake Aware**: Automatically pauses all timers on display sleep / lid close, resumes on wake with a debounced refresh.
-- **Apple Silicon E-Core Scheduling**: Background timer refreshes run on `.utility` QoS + `os.nice(8)` with timer coalescing `.tolerance`.
-- **Zero Idle Churn**: Hidden providers are skipped (`--skip-providers`); countdown timers & animations stop when popover/window is closed; Command Center window completely deallocates its view hierarchy on close.
-- **Side-Effect-Free Visual QA**: `--render-preview` renders Retina snapshots for 10 views without touching user preferences and masks account emails in screenshots.
+- **Apple Silicon E-Core Scheduling**: Background timer refreshes run on `.utility` QoS + `os.nice(8)` with timer coalescing `.tolerance` and clean process-tree teardown on exit/timeout.
+- **Zero Idle Churn**: Hidden providers are skipped (`--skip-providers`); scoped `QuotaClock` prevents 30s ticks from invalidating charts/heatmaps; Command Center window completely deallocates its view hierarchy on close.
+- **Side-Effect-Free Visual QA**: `--render-preview` renders 14 Retina snapshots (including Light Mode & Desktop Widgets) without touching user preferences and masks account emails in screenshots.
 
 ---
 

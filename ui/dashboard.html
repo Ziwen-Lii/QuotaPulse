@@ -298,6 +298,37 @@
     border-radius: 2.5px;
     display: inline-block;
   }
+  .advisor {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 12px;
+    background: var(--card, rgba(255,255,255,0.04));
+    border: 1px solid var(--border, rgba(255,255,255,0.10));
+    border-radius: var(--radius, 12px);
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+  .advisor-caution { font-size: 10.5px; color: #F59E0B; font-weight: 500; }
+  .kpi-row {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 10px;
+  }
+  @media (max-width: 620px) {
+    .kpi-row { grid-template-columns: repeat(2, 1fr); }
+  }
+  .kpi-card {
+    background: var(--card, rgba(255,255,255,0.04));
+    border: 1px solid var(--border, rgba(255,255,255,0.10));
+    border-radius: var(--radius, 12px);
+    padding: 9px 11px;
+  }
+  .kpi-lbl { font-size: 10px; color: var(--muted-foreground, #8C95A6); }
+  .kpi-val { font-size: 15px; font-weight: 700; font-variant-numeric: tabular-nums; margin-top: 2px; }
+  .kpi-sub { font-size: 9.5px; color: var(--muted-foreground, #8C95A6); margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .spark { width: 100%; height: 26px; display: block; margin-top: 3px; }
 </style>
 </head>
 <body>
@@ -330,7 +361,30 @@ function provColor(id, rem) {
   if (rem != null && rem <= 25) return "#F09E29";
   if (id === "antigravity") return "#38BDF8";
   if (id === "codex") return "#8F85FF";
-  return "#34D399";
+  if (id === "opencode") return "#34D399";
+  if (id === "claude") return "#EF8A52";
+  if (id === "cursor") return "#38D2DF";
+  if (id === "copilot") return "#6CA8FA";
+  return "#EAB348";
+}
+function renderSparklineSvg(trend, col) {
+  const pts = (trend && trend.points) || [];
+  if (pts.length < 2) return "";
+  const vals = pts.map(p => p.v);
+  const minV = Math.max(0, Math.min(...vals) - 2);
+  const maxV = Math.min(100, Math.max(...vals) + 2);
+  const span = Math.max(1, maxV - minV);
+  const t0 = pts[0].t, t1 = pts[pts.length - 1].t, tSpan = Math.max(1, t1 - t0);
+  const W = 280, H = 26;
+  const coords = pts.map(p => {
+    const x = ((p.t - t0) / tSpan) * W;
+    const y = H - ((p.v - minV) / span) * (H - 6) - 3;
+    return [x.toFixed(1), y.toFixed(1)];
+  });
+  const line = coords.map((c, i) => `${i === 0 ? "M" : "L"}${c[0]},${c[1]}`).join(" ");
+  const area = `${line} L${coords[coords.length - 1][0]},${H} L${coords[0][0]},${H} Z`;
+  const last = coords[coords.length - 1];
+  return `<svg class="spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none"><path d="${area}" fill="${col}" fill-opacity="0.16"/><path d="${line}" fill="none" stroke="${col}" stroke-width="1.6" stroke-linecap="round"/><circle cx="${last[0]}" cy="${last[1]}" r="2.4" fill="${col}"/></svg>`;
 }
 function fmtTok(n) {
   if (!n || n <= 0) return "0";
@@ -431,10 +485,16 @@ function renderProviders() {
           : `消耗节奏平稳`;
         parts.push(`<div>${msg}</div>`);
       }
+      const hit = p.t3Usage?.last7d?.cacheHitRate ?? p.extras?.cacheHitRate;
       const statLine = [];
       if (p.t3Usage?.today?.tokens) statLine.push(`今日 ${fmtTok(p.t3Usage.today.tokens)} · ${fmtUsd(p.t3Usage.today.costUsd)}`);
       if (p.t3Usage?.last7d?.tokens) statLine.push(`7日 ${fmtTok(p.t3Usage.last7d.tokens)} · ${fmtUsd(p.t3Usage.last7d.costUsd)}`);
-      if (p.extras?.cacheHitRate != null) statLine.push(`缓存命中 ${p.extras.cacheHitRate}%`);
+      if (hit != null) statLine.push(`缓存命中 ${hit}%`);
+      const tr = SNAP.historyTrend && SNAP.historyTrend[p.id];
+      if (tr && tr.points && tr.points.length >= 2) {
+        const burnTxt = (tr.spanHours >= 0.5 && tr.recentBurnPct > 0.05) ? `近 ${tr.spanHours.toFixed(1)}h 消耗 ${tr.recentBurnPct.toFixed(1)}%${tr.etaHours ? ` · 约 ${tr.etaHours}h 触顶` : ""}` : "24h 趋势";
+        parts.push(`<div>${burnTxt}${renderSparklineSvg(tr, col)}</div>`);
+      }
       if (statLine.length) parts.push(`<div style="font-size:10px">${statLine.join(" · ")}</div>`);
       detailHtml = `<div class="prow-detail">${parts.join("")}</div>`;
     }
@@ -566,6 +626,22 @@ function renderHeatmap() {
   `;
 }
 
+function renderKpis() {
+  const t3 = SNAP && SNAP.t3Summary;
+  if (!t3 || !t3.available) return "";
+  const eff = t3.cacheEfficiency7d != null ? t3.cacheEfficiency7d.toFixed(1) : "0.0";
+  const m30 = t3.last30d;
+  const streak = t3.heatmap ? t3.heatmap.currentStreak : 0;
+  return `
+    <div class="kpi-row">
+      <div class="kpi-card"><div class="kpi-lbl">今日消耗</div><div class="kpi-val">${fmtUsd(t3.today.costUsd)}</div><div class="kpi-sub">${fmtTok(t3.today.tokens)} · ${t3.today.sessions || 0} 会话</div></div>
+      <div class="kpi-card"><div class="kpi-lbl">近 7 日</div><div class="kpi-val">${fmtUsd(t3.last7d.costUsd)}</div><div class="kpi-sub">${fmtTok(t3.last7d.tokens)} tok</div></div>
+      <div class="kpi-card"><div class="kpi-lbl">7日缓存节省</div><div class="kpi-val">${fmtUsd(t3.last7d.cacheSavingsUsd)}</div><div class="kpi-sub">省费率 ${eff}%</div></div>
+      <div class="kpi-card"><div class="kpi-lbl">${m30 ? "近 30 日" : "连续活跃"}</div><div class="kpi-val">${m30 ? fmtUsd(m30.costUsd) : `${streak} 天`}</div><div class="kpi-sub">${m30 ? `${fmtTok(m30.tokens)} · 连续 ${streak}天` : ""}</div></div>
+    </div>
+  `;
+}
+
 function render() {
   const root = document.getElementById("root");
   if (!SNAP) {
@@ -573,10 +649,14 @@ function render() {
     return;
   }
   const ts = SNAP.collectedAt ? SNAP.collectedAt.replace("T", " ").slice(0, 16) + " UTC" : "";
+  const rec = SNAP.recommendation;
+  const advHtml = rec && rec.headline
+    ? `<div class="advisor"><span>✦ ${rec.headline}</span>${rec.caution ? `<span class="advisor-caution">⚠ ${rec.caution}</span>` : ""}</div>`
+    : "";
   root.innerHTML = `
     <div class="qp-top">
       <div class="qp-title-row">
-        <span class="qp-title">QuotaPulse</span>
+        <span class="qp-title">QuotaPulse 3.2</span>
         <span class="qp-meta">${ts} · 点击任意行展开详情</span>
       </div>
       <div class="seg">
@@ -584,6 +664,8 @@ function render() {
         <button data-m="used" class="${state.metric === "used" ? "active" : ""}">已用 %</button>
       </div>
     </div>
+    ${advHtml}
+    ${renderKpis()}
     <div class="qp-grid">
       <div class="qp-panel">${renderProviders()}</div>
       <div class="qp-panel">${renderHeatmap()}</div>

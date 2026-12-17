@@ -127,6 +127,7 @@ struct UsageBucketTotals: Codable {
     let costUsd: Double
     let cacheSavingsUsd: Double
     let sessions: Int?
+    let cacheHitRate: Double?
 }
 
 struct T3Summary: Codable {
@@ -141,7 +142,10 @@ struct T3Summary: Codable {
     let last30d: UsageBucketTotals?
     let cacheEfficiency7d: Double?
     let dailyTrend: [DailyTrendItem]?
+    let dailyTrend30d: [DailyTrendItem]?
+    let topModelsToday: [TopModel7d]?
     let topModels7d: [TopModel7d]?
+    let topModels30d: [TopModel7d]?
     let heatmap: HeatmapData?
 }
 
@@ -171,6 +175,7 @@ struct TopModel7d: Codable, Identifiable {
 struct AgentHubSnapshot: Codable {
     let scannedAt: String
     let durationMs: Int?
+    let systemProxy: String?
     let agents: [AgentInfo]
     let mcpServers: [UnifiedMCPServer]
     let skills: [SkillEntry]
@@ -190,6 +195,7 @@ struct AgentInfo: Codable, Identifiable {
     let endpoint: String?
     let endpointStatus: String
     let latencyMs: Int?
+    let viaProxy: Bool?
     let mcpCount: Int
     let skillCount: Int
     let pluginCount: Int
@@ -208,12 +214,20 @@ struct AgentProfile: Codable, Identifiable {
     let hasKey: Bool
 }
 
+struct MCPAgentState: Codable, Identifiable {
+    var id: String { agent }
+    let agent: String
+    let enabled: Bool
+    let toggleable: Bool
+}
+
 struct UnifiedMCPServer: Codable, Identifiable {
     let id: String
     let name: String
     let transport: String
     let target: String
     let agents: [String]
+    let agentStates: [MCPAgentState]?
     let enabled: Bool
     let opencodeToggleable: Bool
     let opencodeEnabled: Bool
@@ -781,6 +795,28 @@ enum QPFormat {
         return target.timeIntervalSince(now) / 3600.0
     }
 
+    /// Distinct 1–2 char menu bar badge so Codex (C) and Claude (CL) or Gemini (GM) and Grok (GK) never collide.
+    static func menuBarTag(for item: MenuBarSummaryItem) -> String {
+        switch item.id {
+        case "antigravity": return "A"
+        case "codex": return "C"
+        case "opencode": return "O"
+        case "claude": return "CL"
+        case "cursor": return "CU"
+        case "copilot": return "CP"
+        case "gemini": return "GM"
+        case "workbuddy": return "WB"
+        case "kimi": return "KM"
+        case "deepseek": return "DS"
+        case "minimax": return "MM"
+        case "openrouter": return "OR"
+        case "grok": return "GK"
+        case "mimo": return "MI"
+        case "zai": return "ZA"
+        default: return String(item.shortName.prefix(2)).uppercased()
+        }
+    }
+
     /// Masks an email address for screenshots/previews (never used for the live user view).
     static func maskEmail(_ raw: String) -> String {
         guard let at = raw.firstIndex(of: "@") else {
@@ -794,6 +830,14 @@ enum QPFormat {
 }
 
 // ============================================================================
+// Scoped Ticker (Prevents 30s countdown updates from re-rendering charts/heatmaps)
+// ============================================================================
+
+final class QuotaClock: ObservableObject {
+    @Published var now: Date = Date()
+}
+
+// ============================================================================
 // Central Observable Store
 // ============================================================================
 
@@ -803,13 +847,17 @@ final class QuotaStore: ObservableObject {
     static var isPreviewing: Bool = false
 
     private let defaults = UserDefaults.standard
+    let clock = QuotaClock()
 
     @Published var snapshot: QuotaSnapshot?
     @Published var agentHub: AgentHubSnapshot?
     @Published var isRefreshing: Bool = false
     @Published var isScanningAgents: Bool = false
     @Published var isPopoverOpen: Bool = false
-    @Published var nowTick: Date = Date()
+    var nowTick: Date {
+        get { clock.now }
+        set { clock.now = newValue }
+    }
     @Published var activeTab: PopoverTab = .quota {
         didSet {
             if activeTab == .agents && agentHub == nil {
@@ -915,6 +963,12 @@ final class QuotaStore: ObservableObject {
             defaults.set(lowQuotaAlertsEnabled, forKey: "qp2.lowQuotaAlerts")
         }
     }
+    @Published var lowQuotaThreshold: Int {
+        didSet {
+            guard !QuotaStore.isPreviewing else { return }
+            defaults.set(lowQuotaThreshold, forKey: "qp3.lowQuotaThreshold")
+        }
+    }
     @Published var launchAtLogin: Bool {
         didSet {
             guard !QuotaStore.isPreviewing else { return }
@@ -932,7 +986,7 @@ final class QuotaStore: ObservableObject {
         didSet {
             guard !QuotaStore.isPreviewing else { return }
             defaults.set(Array(enabledExtraProviders), forKey: "qp3.extraProviders")
-            onRequestRefresh?()
+            onExtraProvidersChanged?()
         }
     }
 
@@ -941,17 +995,24 @@ final class QuotaStore: ObservableObject {
     var onWidgetChanged: (() -> Void)?
     var onScheduleChanged: (() -> Void)?
     var onLaunchAtLoginChanged: ((Bool) -> Void)?
+    var onExtraProvidersChanged: (() -> Void)?
     var onRequestRefresh: (() -> Void)?
     var onRequestQuit: (() -> Void)?
     var onRequestWidgetContextMenu: (() -> Void)?
     var onRequestResetWidgetPosition: (() -> Void)?
     var onRequestCopySummary: (() -> Void)?
     var onRequestOpenCommandCenter: ((CommandCenterSection) -> Void)?
+    var onRequestOpenPopover: (() -> Void)?
     var onRequestScanAgents: ((Bool) -> Void)?
     var onSetCodexModel: ((String) -> Void)?
     var onSetCodexEffort: ((String) -> Void)?
+    var onSetClaudeModel: ((String) -> Void)?
     var onApplyClaudeProfile: ((String) -> Void)?
+    var onApplyCodexProfile: ((String) -> Void)?
     var onToggleOpenCodeMCP: ((String, Bool) -> Void)?
+    var onToggleMCP: ((String, String, Bool) -> Void)?
+    var onControlTunnel: ((String, String) -> Void)?
+    var onTestNotification: (() -> Void)?
     var onOpenPath: ((String, Bool) -> Void)? // (path, revealInFinder)
 
     init() {
@@ -970,6 +1031,8 @@ final class QuotaStore: ObservableObject {
         let sec = defaults.integer(forKey: "qp2.refreshSec")
         self.refreshIntervalSec = sec >= 60 ? sec : 180
         self.lowQuotaAlertsEnabled = defaults.object(forKey: "qp2.lowQuotaAlerts") == nil ? true : defaults.bool(forKey: "qp2.lowQuotaAlerts")
+        let thresh = defaults.integer(forKey: "qp3.lowQuotaThreshold")
+        self.lowQuotaThreshold = (5...35).contains(thresh) ? thresh : 15
         let agentPath = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/LaunchAgents/local.t3.quotapulse.plist").path
         self.launchAtLogin = FileManager.default.fileExists(atPath: agentPath)
@@ -994,12 +1057,19 @@ final class QuotaStore: ObservableObject {
         }
     }
 
+    private static let coreProviderIDs: Set<String> = ["antigravity", "codex", "opencode"]
+
+    private func isProviderVisible(_ id: String) -> Bool {
+        if hiddenProviders.contains(id) { return false }
+        return QuotaStore.coreProviderIDs.contains(id) || enabledExtraProviders.contains(id)
+    }
+
     var visibleProviders: [ProviderQuota] {
-        (snapshot?.providers ?? []).filter { !hiddenProviders.contains($0.id) }
+        (snapshot?.providers ?? []).filter { isProviderVisible($0.id) }
     }
 
     var visibleMenuSummary: [MenuBarSummaryItem] {
-        (snapshot?.menuBarSummary ?? []).filter { !hiddenProviders.contains($0.id) }
+        (snapshot?.menuBarSummary ?? []).filter { isProviderVisible($0.id) }
     }
 
     func toggleProviderVisibility(_ id: String) {
@@ -1008,7 +1078,7 @@ final class QuotaStore: ObservableObject {
             if let p = snapshot?.providers.first(where: { $0.id == id }), p.status == "paused" || p.windows.isEmpty {
                 onRequestRefresh?()
             }
-        } else if (snapshot?.providers.count ?? 3) - hiddenProviders.count > 1 {
+        } else if visibleProviders.count > 1 {
             hiddenProviders.insert(id)
         }
     }

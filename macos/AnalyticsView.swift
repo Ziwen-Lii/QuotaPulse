@@ -10,8 +10,17 @@ struct AnalyticsView: View {
     let wide: Bool
 
     @State private var hoveredDay: DailyTrendItem? = nil
+    @State private var modelScope: Int = 1 // 0 = 今日, 1 = 7日, 2 = 30日
 
     private var summary: T3Summary? { store.snapshot?.t3Summary }
+
+    private func modelsForScope(_ s: T3Summary) -> [TopModel7d] {
+        switch modelScope {
+        case 0: return s.topModelsToday ?? s.topModels7d ?? []
+        case 2: return s.topModels30d ?? s.topModels7d ?? []
+        default: return s.topModels7d ?? []
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: wide ? 14 : 10) {
@@ -27,12 +36,13 @@ struct AnalyticsView: View {
                     dailyBarChart(trend: trend)
                 }
 
-                // 3. Top Models Leaderboard (7d)
-                if let models = s.topModels7d, !models.isEmpty {
-                    topModelsCard(models: models)
+                // 3. Top Models Leaderboard (今日 / 7日 / 30日)
+                let scopedModels = modelsForScope(s)
+                if !scopedModels.isEmpty || !(s.topModels7d ?? []).isEmpty {
+                    topModelsCard(models: scopedModels, hasToday: !(s.topModelsToday ?? []).isEmpty, has30d: !(s.topModels30d ?? []).isEmpty)
                 }
 
-                // 4. Full Heatmap in Wide Command Center
+                // 4. Full Heatmap in Wide Command Center (or in Popover Analytics if hidden on Quota tab)
                 if wide {
                     GitHubHeatmapView(
                         store: store,
@@ -43,6 +53,18 @@ struct AnalyticsView: View {
                         compact: false
                     )
                     .padding(14)
+                    .background(cardSurface)
+                } else if !store.showHeatmapInPopover {
+                    GitHubHeatmapView(
+                        store: store,
+                        tokens: tokens,
+                        weeksToShow: 17,
+                        cellSize: 13.5,
+                        cellSpacing: 3.5,
+                        compact: false
+                    )
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 11)
                     .background(cardSurface)
                 }
             } else {
@@ -207,9 +229,22 @@ struct AnalyticsView: View {
                 Spacer()
 
                 if let d = hoveredDay {
-                    Text("\(QPFormat.shortDate(d.day)) · \(QPFormat.usd(d.costUsd)) (\(QPFormat.tokens(d.tokens)))")
-                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                        .foregroundColor(tokens.primaryText)
+                    let parts: [String] = [
+                        d.antigravity > 0.01 ? "AGY \(QPFormat.usd(d.antigravity))" : nil,
+                        d.codex > 0.01 ? "CDX \(QPFormat.usd(d.codex))" : nil,
+                        d.opencode > 0.01 ? "OC \(QPFormat.usd(d.opencode))" : nil,
+                    ].compactMap { $0 }
+                    HStack(spacing: 5) {
+                        Text("\(QPFormat.shortDate(d.day)) \(QPFormat.usd(d.costUsd))")
+                            .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                            .foregroundColor(tokens.primaryText)
+                        if !parts.isEmpty {
+                            Text("· " + parts.joined(separator: " "))
+                                .font(.system(size: 9.5).monospacedDigit())
+                                .foregroundColor(tokens.tertiaryText)
+                                .lineLimit(1)
+                        }
+                    }
                 } else {
                     HStack(spacing: 8) {
                         legendDot("AGY", color: agyCol)
@@ -283,61 +318,78 @@ struct AnalyticsView: View {
         .background(cardSurface)
     }
 
-    // MARK: - Top Models Leaderboard
+    // MARK: - Top Models Leaderboard (今日 / 7日 / 30日)
 
-    private func topModelsCard(models: [TopModel7d]) -> some View {
+    private func topModelsCard(models: [TopModel7d], hasToday: Bool, has30d: Bool) -> some View {
         let shown = Array(models.prefix(wide ? 8 : 5))
         let maxCost = max(0.01, shown.map(\.costUsd).max() ?? 1.0)
 
         return VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("近 7 日主力模型排行")
+            HStack(spacing: 6) {
+                Text("主力模型排行")
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundColor(tokens.primaryText)
                 Spacer()
-                Text("按等效费用排序")
-                    .font(.system(size: 10))
-                    .foregroundColor(tokens.tertiaryText)
+                if hasToday || has30d {
+                    HStack(spacing: 2) {
+                        scopeBtn("今日", idx: 0, enabled: hasToday)
+                        scopeBtn("7日", idx: 1, enabled: true)
+                        scopeBtn("30日", idx: 2, enabled: has30d)
+                    }
+                    .padding(2)
+                    .background(RoundedRectangle(cornerRadius: 6.5, style: .continuous).fill(tokens.pillFill))
+                } else {
+                    Text("按等效费用排序")
+                        .font(.system(size: 10))
+                        .foregroundColor(tokens.tertiaryText)
+                }
             }
 
-            VStack(spacing: 7) {
-                ForEach(shown) { m in
-                    let col = tokens.providerColor(m.provider, remaining: nil)
-                    let frac = max(0.04, min(1.0, m.costUsd / maxCost))
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            Text(shortProviderTag(m.provider))
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundColor(col)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1.5)
-                                .background(Capsule().fill(col.opacity(0.16)))
+            if shown.isEmpty {
+                Text("该时段暂无模型消耗记录")
+                    .font(.system(size: 11))
+                    .foregroundColor(tokens.tertiaryText)
+                    .padding(.vertical, 6)
+            } else {
+                VStack(spacing: 7) {
+                    ForEach(shown) { m in
+                        let col = tokens.providerColor(m.provider, remaining: nil)
+                        let frac = max(0.04, min(1.0, m.costUsd / maxCost))
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(shortProviderTag(m.provider))
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundColor(col)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1.5)
+                                    .background(Capsule().fill(col.opacity(0.16)))
 
-                            Text(cleanModelName(m.model))
-                                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                                .foregroundColor(tokens.primaryText)
-                                .lineLimit(1)
+                                Text(cleanModelName(m.model))
+                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                    .foregroundColor(tokens.primaryText)
+                                    .lineLimit(1)
 
-                            Spacer(minLength: 4)
+                                Spacer(minLength: 4)
 
-                            Text(QPFormat.tokens(m.tokens))
-                                .font(.system(size: 10).monospacedDigit())
-                                .foregroundColor(tokens.tertiaryText)
+                                Text(QPFormat.tokens(m.tokens))
+                                    .font(.system(size: 10).monospacedDigit())
+                                    .foregroundColor(tokens.tertiaryText)
 
-                            Text(QPFormat.usd(m.costUsd))
-                                .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                                .foregroundColor(tokens.primaryText)
-                                .frame(width: 44, alignment: .trailing)
+                                Text(QPFormat.usd(m.costUsd))
+                                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                                    .foregroundColor(tokens.primaryText)
+                                    .frame(width: 44, alignment: .trailing)
+                            }
+
+                            QuotaProgressBar(
+                                fraction: frac,
+                                paceMarker: nil,
+                                fillColor: col.opacity(0.88),
+                                trackColor: tokens.trackFill,
+                                markerColor: .clear,
+                                height: 3.5
+                            )
                         }
-
-                        QuotaProgressBar(
-                            fraction: frac,
-                            paceMarker: nil,
-                            fillColor: col.opacity(0.88),
-                            trackColor: tokens.trackFill,
-                            markerColor: .clear,
-                            height: 3.5
-                        )
                     }
                 }
             }
@@ -345,6 +397,28 @@ struct AnalyticsView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 11)
         .background(cardSurface)
+    }
+
+    private func scopeBtn(_ title: String, idx: Int, enabled: Bool) -> some View {
+        Button {
+            if enabled {
+                withAnimation(.easeOut(duration: 0.14)) {
+                    modelScope = idx
+                }
+            }
+        } label: {
+            Text(title)
+                .font(.system(size: 9.5, weight: modelScope == idx ? .semibold : .regular))
+                .foregroundColor(modelScope == idx ? tokens.primaryText : (enabled ? tokens.secondaryText : tokens.tertiaryText.opacity(0.5)))
+                .padding(.horizontal, 6.5)
+                .padding(.vertical, 2.5)
+                .background(
+                    RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                        .fill(modelScope == idx ? tokens.pillActiveFill : Color.clear)
+                )
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
     }
 
     private func legendDot(_ label: String, color: Color) -> some View {

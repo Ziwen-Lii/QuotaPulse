@@ -192,37 +192,57 @@ struct GitHubHeatmapView: View {
                             }
                         }
 
-                        // Week columns
-                        ForEach(0..<cols.count, id: \.self) { ci in
-                            let weekDays = cols[ci]
-                            VStack(spacing: cellSpacing) {
-                                ForEach(weekDays) { day in
+                        // Week columns rendered via single hardware-accelerated Canvas (zero 140-view churn)
+                        let totalW = CGFloat(cols.count) * cellSize + CGFloat(max(0, cols.count - 1)) * cellSpacing
+                        let totalH = 7.0 * cellSize + 6.0 * cellSpacing
+                        let stride = cellSize + cellSpacing
+                        let corner = compact ? 2.2 : 2.8
+
+                        Canvas { ctx, _ in
+                            for (ci, weekDays) in cols.enumerated() {
+                                let x = CGFloat(ci) * stride
+                                for (ri, day) in weekDays.enumerated() {
+                                    if day.isFuture { continue }
+                                    let y = CGFloat(ri) * stride
                                     let lvl = day.level(filter: store.heatmapFilter, metric: store.heatmapMetric)
                                     let isHov = hoveredDay == day
-                                    if day.isFuture {
-                                        Color.clear
-                                            .frame(width: cellSize, height: cellSize)
-                                    } else {
-                                        RoundedRectangle(cornerRadius: compact ? 2.2 : 2.8, style: .continuous)
-                                            .fill(store.heatmapPalette.color(for: lvl, isDark: tokens.isDark))
-                                            .overlay(
-                                                RoundedRectangle(cornerRadius: compact ? 2.2 : 2.8, style: .continuous)
-                                                    .strokeBorder(
-                                                        isHov ? tokens.primaryText.opacity(0.85) : (lvl > 0 ? Color.white.opacity(tokens.isDark ? 0.08 : 0.25) : Color.clear),
-                                                        lineWidth: isHov ? 1.2 : 0.5
-                                                    )
-                                            )
-                                            .frame(width: cellSize, height: cellSize)
-                                            .scaleEffect(isHov ? 1.15 : 1.0)
-                                            .animation(.easeOut(duration: 0.1), value: isHov)
-                                            .onHover { inside in
-                                                if inside {
-                                                    hoveredDay = day
-                                                } else if hoveredDay == day {
-                                                    hoveredDay = nil
-                                                }
-                                            }
+                                    let baseRect = CGRect(x: x, y: y, width: cellSize, height: cellSize)
+                                    let rect = isHov ? baseRect.insetBy(dx: -0.9, dy: -0.9) : baseRect
+                                    let path = Path(roundedRect: rect, cornerRadius: corner, style: .continuous)
+                                    ctx.fill(path, with: .color(store.heatmapPalette.color(for: lvl, isDark: tokens.isDark)))
+                                    if isHov {
+                                        ctx.stroke(path, with: .color(tokens.primaryText.opacity(0.9)), lineWidth: 1.3)
+                                    } else if lvl > 0 {
+                                        ctx.stroke(
+                                            Path(roundedRect: baseRect.insetBy(dx: 0.25, dy: 0.25), cornerRadius: corner, style: .continuous),
+                                            with: .color(Color.white.opacity(tokens.isDark ? 0.08 : 0.25)),
+                                            lineWidth: 0.5
+                                        )
                                     }
+                                }
+                            }
+                        }
+                        .frame(width: totalW, height: totalH)
+                        .contentShape(Rectangle())
+                        .onContinuousHover { phase in
+                            switch phase {
+                            case .active(let loc):
+                                guard loc.x >= 0, loc.y >= 0, loc.x <= totalW, loc.y <= totalH else {
+                                    if hoveredDay != nil { hoveredDay = nil }
+                                    return
+                                }
+                                let ci = min(cols.count - 1, max(0, Int(loc.x / stride)))
+                                let ri = min(6, max(0, Int(loc.y / stride)))
+                                if ci < cols.count && ri < cols[ci].count {
+                                    let d = cols[ci][ri]
+                                    let target: HeatmapDay? = d.isFuture ? nil : d
+                                    if hoveredDay != target {
+                                        hoveredDay = target
+                                    }
+                                }
+                            case .ended:
+                                if hoveredDay != nil {
+                                    hoveredDay = nil
                                 }
                             }
                         }

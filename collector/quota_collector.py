@@ -18,10 +18,12 @@ import os
 import re
 import select
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -30,6 +32,74 @@ HOME = Path.home()
 CACHE_DIR = HOME / ".cache" / "quotapulse"
 CACHE_FILE = CACHE_DIR / "latest.json"
 HISTORY_FILE = CACHE_DIR / "history.jsonl"
+RATES_CACHE_FILE = CACHE_DIR / "t3_rates_cache.json"
+T3_RAW_MEMO_FILE = CACHE_DIR / "t3_raw_memo.json"
+
+_PROCS_LOCK = threading.Lock()
+_ACTIVE_PROCS: set = set()
+
+
+def _register_proc(proc: subprocess.Popen) -> None:
+    with _PROCS_LOCK:
+        _ACTIVE_PROCS.add(proc)
+
+
+def _unregister_proc(proc: subprocess.Popen) -> None:
+    with _PROCS_LOCK:
+        _ACTIVE_PROCS.discard(proc)
+
+
+def _terminate_active_procs(*_args: Any) -> None:
+    with _PROCS_LOCK:
+        procs = list(_ACTIVE_PROCS)
+    for p in procs:
+        try:
+            if p.poll() is None:
+                p.terminate()
+        except Exception:
+            pass
+    deadline = time.time() + 0.4
+    for p in procs:
+        rem = max(0.0, deadline - time.time())
+        try:
+            p.wait(timeout=rem)
+        except Exception:
+            try:
+                p.kill()
+            except Exception:
+                pass
+
+
+def _run_managed(
+    cmd: List[str],
+    timeout: float,
+    env: Optional[Dict[str, str]] = None,
+) -> Tuple[int, str, str]:
+    """Run a CLI subprocess while registering it for clean teardown on SIGTERM."""
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    _register_proc(proc)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        return proc.returncode, out or "", err or ""
+    except subprocess.TimeoutExpired:
+        try:
+            proc.terminate()
+            out, err = proc.communicate(timeout=1.0)
+        except Exception:
+            try:
+                proc.kill()
+                proc.communicate(timeout=0.5)
+            except Exception:
+                pass
+        raise
+    finally:
+        _unregister_proc(proc)
 
 DEFAULT_PATH_DIRS = [
     str(HOME / ".local" / "bin"),
@@ -261,16 +331,10 @@ def fetch_agy() -> Dict[str, Any]:
         env.pop(k, None)
 
     try:
-        proc = subprocess.run(
-            [agy_bin, "usage", "--json"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            env=env,
-        )
-        raw = proc.stdout.strip()
-        if proc.returncode != 0 or not raw:
-            raise RuntimeError(proc.stderr.strip() or f"exit {proc.returncode}")
+        rc, stdout_s, stderr_s = _run_managed([agy_bin, "usage", "--json"], timeout=30, env=env)
+        raw = stdout_s.strip()
+        if rc != 0 or not raw:
+            raise RuntimeError(stderr_s.strip() or f"exit {rc}")
 
         # Sometimes spinner/log lines could precede JSON; locate first '{'
         idx = raw.find("{")
@@ -397,6 +461,7 @@ def fetch_codex() -> Dict[str, Any]:
                 stderr=subprocess.PIPE,
                 text=True,
             )
+            _register_proc(proc)
             reqs = [
                 {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "quotapulse", "version": "1.0.0"}}},
                 {"jsonrpc": "2.0", "method": "initialized"},
@@ -435,6 +500,7 @@ def fetch_codex() -> Dict[str, Any]:
                             stream.close()
                     except Exception:
                         pass
+                _unregister_proc(proc)
                 try:
                     proc.terminate()
                     proc.wait(timeout=1.5)
@@ -444,6 +510,7 @@ def fetch_codex() -> Dict[str, Any]:
                         proc.wait(timeout=1.0)
                     except Exception:
                         pass
+                _unregister_proc(proc)
 
     acct_res = (got.get(2) or {}).get("result") or {}
     rl_res = (got.get(3) or {}).get("result") or {}
@@ -686,16 +753,21 @@ def read_opencode_local_db() -> Dict[str, Any]:
     return stats
 
 
-def fetch_opencode() -> Dict[str, Any]:
-    t0 = time.time()
-    local_stats = read_opencode_local_db()
-    codexbar_bin = find_binary(
+def _find_codexbar_bin() -> Optional[str]:
+    return find_binary(
         "codexbar",
         [
             "/opt/homebrew/bin/codexbar",
             "/Applications/CodexBar.app/Contents/Helpers/CodexBarCLI",
         ],
     )
+
+
+def fetch_opencode(codexbar_bin: Optional[str] = None) -> Dict[str, Any]:
+    t0 = time.time()
+    local_stats = read_opencode_local_db()
+    if codexbar_bin is None:
+        codexbar_bin = _find_codexbar_bin()
 
     result: Dict[str, Any] = {
         "id": "opencode",
@@ -717,14 +789,12 @@ def fetch_opencode() -> Dict[str, Any]:
 
     if codexbar_bin:
         try:
-            proc = subprocess.run(
+            rc, stdout_s, _ = _run_managed(
                 [codexbar_bin, "usage", "--provider", "opencodego", "--json"],
-                capture_output=True,
-                text=True,
                 timeout=25,
             )
-            raw = proc.stdout.strip()
-            if proc.returncode == 0 and raw:
+            raw = stdout_s.strip()
+            if rc == 0 and raw:
                 idx = raw.find("[")
                 if idx > 0:
                     raw = raw[idx:]
@@ -804,14 +874,12 @@ EXTRA_PROVIDER_META: Dict[str, Dict[str, str]] = {
 }
 
 
-def fetch_codexbar_extra(pid: str) -> Dict[str, Any]:
+def fetch_codexbar_extra(pid: str, codexbar_bin: Optional[str] = None) -> Dict[str, Any]:
     """Generic quota probe for any extra agent supported by local CodexBar CLI."""
     t0 = time.time()
     meta = EXTRA_PROVIDER_META.get(pid, {"shortName": pid[:3].upper(), "name": pid.capitalize(), "cbId": pid})
-    codexbar_bin = find_binary(
-        "codexbar",
-        ["/opt/homebrew/bin/codexbar", "/Applications/CodexBar.app/Contents/Helpers/CodexBarCLI"],
-    )
+    if codexbar_bin is None:
+        codexbar_bin = _find_codexbar_bin()
     result: Dict[str, Any] = {
         "id": pid,
         "shortName": meta["shortName"],
@@ -835,15 +903,13 @@ def fetch_codexbar_extra(pid: str) -> Dict[str, Any]:
         return result
 
     try:
-        proc = subprocess.run(
+        rc, stdout_s, stderr_s = _run_managed(
             [codexbar_bin, "usage", "--provider", meta["cbId"], "--json", "--web-timeout", "10"],
-            capture_output=True,
-            text=True,
             timeout=16,
         )
-        raw = proc.stdout.strip()
-        if proc.returncode != 0 or not raw:
-            raise RuntimeError((proc.stderr.strip() or f"exit {proc.returncode}")[:120])
+        raw = stdout_s.strip()
+        if rc != 0 or not raw:
+            raise RuntimeError((stderr_s.strip() or f"exit {rc}")[:120])
         idx = raw.find("[")
         if idx > 0:
             raw = raw[idx:]
@@ -992,171 +1058,203 @@ def _assign_levels(values: List[float]) -> List[int]:
 
 
 def _summarize_t3_buckets(buckets: List[Dict[str, Any]], out: Dict[str, Any], today_date: dt.date) -> Dict[str, Any]:
-    if True:
-        today_str = today_date.strftime("%Y-%m-%d")
-        days_7 = [(today_date - dt.timedelta(days=i)).strftime("%Y-%m-%d") for i in range(6, -1, -1)]
-        days_7_set = set(days_7)
-        days_30_set = {(today_date - dt.timedelta(days=i)).strftime("%Y-%m-%d") for i in range(29, -1, -1)}
+    today_str = today_date.strftime("%Y-%m-%d")
+    days_7 = [(today_date - dt.timedelta(days=i)).strftime("%Y-%m-%d") for i in range(6, -1, -1)]
+    days_7_set = set(days_7)
+    days_30 = [(today_date - dt.timedelta(days=i)).strftime("%Y-%m-%d") for i in range(29, -1, -1)]
+    days_30_set = set(days_30)
 
-        # Build a GitHub-aligned 20-week grid ending on the current week's Saturday (or today)
-        # GitHub Sunday=0 .. Saturday=6
-        today_sun_idx = (today_date.weekday() + 1) % 7
-        end_of_week = today_date + dt.timedelta(days=(6 - today_sun_idx))
-        weeks_count = 20
-        grid_start = end_of_week - dt.timedelta(days=weeks_count * 7 - 1)
-        all_grid_dates = [grid_start + dt.timedelta(days=i) for i in range(weeks_count * 7)]
+    # Build a GitHub-aligned 20-week grid ending on the current week's Saturday (or today)
+    # GitHub Sunday=0 .. Saturday=6
+    today_sun_idx = (today_date.weekday() + 1) % 7
+    end_of_week = today_date + dt.timedelta(days=(6 - today_sun_idx))
+    weeks_count = 20
+    grid_start = end_of_week - dt.timedelta(days=weeks_count * 7 - 1)
+    all_grid_dates = [grid_start + dt.timedelta(days=i) for i in range(weeks_count * 7)]
 
-        grid_map: Dict[str, Dict[str, Any]] = {}
-        for d_obj in all_grid_dates:
-            ds = d_obj.strftime("%Y-%m-%d")
-            grid_map[ds] = {
-                "day": ds,
-                "weekday": (d_obj.weekday() + 1) % 7,  # 0=Sun..6=Sat
-                "isFuture": d_obj > today_date,
-                "tokens": 0,
-                "costUsd": 0.0,
-                "sessions": 0,
-                "antigravityTokens": 0,
-                "antigravityCost": 0.0,
-                "codexTokens": 0,
-                "codexCost": 0.0,
-                "opencodeTokens": 0,
-                "opencodeCost": 0.0,
-            }
-
-        daily_map: Dict[str, Dict[str, Any]] = {
-            d: {"day": d, "tokens": 0, "costUsd": 0.0, "antigravity": 0.0, "codex": 0.0, "opencode": 0.0, "other": 0.0}
-            for d in days_7
+    grid_map: Dict[str, Dict[str, Any]] = {}
+    for d_obj in all_grid_dates:
+        ds = d_obj.strftime("%Y-%m-%d")
+        grid_map[ds] = {
+            "day": ds,
+            "weekday": (d_obj.weekday() + 1) % 7,  # 0=Sun..6=Sat
+            "isFuture": d_obj > today_date,
+            "tokens": 0,
+            "costUsd": 0.0,
+            "sessions": 0,
+            "antigravityTokens": 0,
+            "antigravityCost": 0.0,
+            "codexTokens": 0,
+            "codexCost": 0.0,
+            "opencodeTokens": 0,
+            "opencodeCost": 0.0,
         }
-        model_map: Dict[str, Dict[str, Any]] = {}
 
-        def add_prov(bucket_target: Dict[str, Any], prov: str, toks: int, cost: float, sav: float, sess: int) -> None:
-            bp = bucket_target["byProvider"].setdefault(
-                prov, {"tokens": 0, "costUsd": 0.0, "cacheSavingsUsd": 0.0, "sessions": 0}
-            )
-            bp["tokens"] += toks
-            bp["costUsd"] = round(bp["costUsd"] + cost, 4)
-            bp["cacheSavingsUsd"] = round(bp["cacheSavingsUsd"] + sav, 4)
-            bp["sessions"] += sess
-            bucket_target["tokens"] += toks
-            bucket_target["costUsd"] = round(bucket_target["costUsd"] + cost, 4)
-            bucket_target["cacheSavingsUsd"] = round(bucket_target["cacheSavingsUsd"] + sav, 4)
-            bucket_target["sessions"] += sess
+    daily_map: Dict[str, Dict[str, Any]] = {
+        d: {"day": d, "tokens": 0, "costUsd": 0.0, "antigravity": 0.0, "codex": 0.0, "opencode": 0.0, "other": 0.0}
+        for d in days_7
+    }
+    daily_30_map: Dict[str, Dict[str, Any]] = {
+        d: {"day": d, "tokens": 0, "costUsd": 0.0, "antigravity": 0.0, "codex": 0.0, "opencode": 0.0, "other": 0.0}
+        for d in days_30
+    }
+    model_map_today: Dict[str, Dict[str, Any]] = {}
+    model_map_7d: Dict[str, Dict[str, Any]] = {}
+    model_map_30d: Dict[str, Dict[str, Any]] = {}
+    cache_acc: Dict[str, Dict[str, Tuple[int, int]]] = {"today": {}, "last7d": {}, "last30d": {}}
 
-        for b in buckets:
-            day = b.get("day")
-            if not day:
-                continue
-            prov = b.get("provider") or "other"
-            t = b.get("totals") or {}
-            toks = int(
-                (t.get("uncachedInputTokens") or 0)
-                + (t.get("cachedInputTokens") or 0)
-                + (t.get("cacheCreationTokens") or 0)
-                + (t.get("outputTokens") or 0)
-            )
-            cost = float(b.get("costUsd") or 0.0)
-            sav = float(b.get("cacheSavingsUsd") or 0.0)
-            sess = int(b.get("sessions") or 0)
+    def add_prov(bucket_name: str, bucket_target: Dict[str, Any], prov: str, toks: int, cost: float, sav: float, sess: int, uncached_inp: int, cached_inp: int) -> None:
+        bp = bucket_target["byProvider"].setdefault(
+            prov, {"tokens": 0, "costUsd": 0.0, "cacheSavingsUsd": 0.0, "sessions": 0}
+        )
+        bp["tokens"] += toks
+        bp["costUsd"] = round(bp["costUsd"] + cost, 4)
+        bp["cacheSavingsUsd"] = round(bp["cacheSavingsUsd"] + sav, 4)
+        bp["sessions"] += sess
+        u0, c0 = cache_acc[bucket_name].get(prov, (0, 0))
+        cache_acc[bucket_name][prov] = (u0 + uncached_inp, c0 + cached_inp)
+        bucket_target["tokens"] += toks
+        bucket_target["costUsd"] = round(bucket_target["costUsd"] + cost, 4)
+        bucket_target["cacheSavingsUsd"] = round(bucket_target["cacheSavingsUsd"] + sav, 4)
+        bucket_target["sessions"] += sess
 
-            if day in grid_map:
-                gm = grid_map[day]
-                gm["tokens"] += toks
-                gm["costUsd"] = round(gm["costUsd"] + cost, 2)
-                gm["sessions"] += sess
-                if prov == "antigravity":
-                    gm["antigravityTokens"] += toks
-                    gm["antigravityCost"] = round(gm["antigravityCost"] + cost, 2)
-                elif prov == "codex":
-                    gm["codexTokens"] += toks
-                    gm["codexCost"] = round(gm["codexCost"] + cost, 2)
-                elif prov == "opencode":
-                    gm["opencodeTokens"] += toks
-                    gm["opencodeCost"] = round(gm["opencodeCost"] + cost, 2)
+    for b in buckets:
+        day = b.get("day")
+        if not day:
+            continue
+        prov = b.get("provider") or "other"
+        t = b.get("totals") or {}
+        uncached_inp = int(t.get("uncachedInputTokens") or 0)
+        cached_inp = int(t.get("cachedInputTokens") or 0)
+        cache_create = int(t.get("cacheCreationTokens") or 0)
+        out_tok = int(t.get("outputTokens") or 0)
+        toks = uncached_inp + cached_inp + cache_create + out_tok
+        cost = float(b.get("costUsd") or 0.0)
+        sav = float(b.get("cacheSavingsUsd") or 0.0)
+        sess = int(b.get("sessions") or 0)
 
-            if day in days_30_set:
-                add_prov(out["last30d"], prov, toks, cost, sav, sess)
+        if day in grid_map:
+            gm = grid_map[day]
+            gm["tokens"] += toks
+            gm["costUsd"] = round(gm["costUsd"] + cost, 2)
+            gm["sessions"] += sess
+            if prov == "antigravity":
+                gm["antigravityTokens"] += toks
+                gm["antigravityCost"] = round(gm["antigravityCost"] + cost, 2)
+            elif prov == "codex":
+                gm["codexTokens"] += toks
+                gm["codexCost"] = round(gm["codexCost"] + cost, 2)
+            elif prov == "opencode":
+                gm["opencodeTokens"] += toks
+                gm["opencodeCost"] = round(gm["opencodeCost"] + cost, 2)
 
-            if day not in days_7_set:
-                continue
+        mname = b.get("model") or "unknown"
+        mk = f"{prov}:{mname}"
 
-            add_prov(out["last7d"], prov, toks, cost, sav, sess)
-            if day == today_str:
-                add_prov(out["today"], prov, toks, cost, sav, sess)
-
-            dm = daily_map[day]
-            dm["tokens"] += toks
-            dm["costUsd"] = round(dm["costUsd"] + cost, 2)
+        if day in days_30_set:
+            add_prov("last30d", out["last30d"], prov, toks, cost, sav, sess, uncached_inp, cached_inp)
+            dm30 = daily_30_map[day]
+            dm30["tokens"] += toks
+            dm30["costUsd"] = round(dm30["costUsd"] + cost, 2)
             if prov in ("antigravity", "codex", "opencode"):
-                dm[prov] = round(dm[prov] + cost, 2)
+                dm30[prov] = round(dm30[prov] + cost, 2)
             else:
-                dm["other"] = round(dm["other"] + cost, 2)
+                dm30["other"] = round(dm30["other"] + cost, 2)
+            mm30 = model_map_30d.setdefault(mk, {"provider": prov, "model": mname, "tokens": 0, "costUsd": 0.0})
+            mm30["tokens"] += toks
+            mm30["costUsd"] = round(mm30["costUsd"] + cost, 2)
 
-            mname = b.get("model") or "unknown"
-            mk = f"{prov}:{mname}"
-            mm = model_map.setdefault(mk, {"provider": prov, "model": mname, "tokens": 0, "costUsd": 0.0})
-            mm["tokens"] += toks
-            mm["costUsd"] = round(mm["costUsd"] + cost, 2)
+        if day not in days_7_set:
+            continue
 
-        ordered_days = [grid_map[d.strftime("%Y-%m-%d")] for d in all_grid_dates]
+        add_prov("last7d", out["last7d"], prov, toks, cost, sav, sess, uncached_inp, cached_inp)
+        mm7 = model_map_7d.setdefault(mk, {"provider": prov, "model": mname, "tokens": 0, "costUsd": 0.0})
+        mm7["tokens"] += toks
+        mm7["costUsd"] = round(mm7["costUsd"] + cost, 2)
 
-        # Compute 0..4 quantile levels for all & per-provider (tokens and cost)
-        lvl_all_tok = _assign_levels([x["tokens"] for x in ordered_days])
-        lvl_all_cost = _assign_levels([x["costUsd"] for x in ordered_days])
-        lvl_agy_tok = _assign_levels([x["antigravityTokens"] for x in ordered_days])
-        lvl_agy_cost = _assign_levels([x["antigravityCost"] for x in ordered_days])
-        lvl_cdx_tok = _assign_levels([x["codexTokens"] for x in ordered_days])
-        lvl_cdx_cost = _assign_levels([x["codexCost"] for x in ordered_days])
-        lvl_oc_tok = _assign_levels([x["opencodeTokens"] for x in ordered_days])
-        lvl_oc_cost = _assign_levels([x["opencodeCost"] for x in ordered_days])
+        if day == today_str:
+            add_prov("today", out["today"], prov, toks, cost, sav, sess, uncached_inp, cached_inp)
+            mm0 = model_map_today.setdefault(mk, {"provider": prov, "model": mname, "tokens": 0, "costUsd": 0.0})
+            mm0["tokens"] += toks
+            mm0["costUsd"] = round(mm0["costUsd"] + cost, 2)
 
-        for i, item in enumerate(ordered_days):
-            item["levels"] = {
-                "allTokens": lvl_all_tok[i],
-                "allCost": lvl_all_cost[i],
-                "antigravityTokens": lvl_agy_tok[i],
-                "antigravityCost": lvl_agy_cost[i],
-                "codexTokens": lvl_cdx_tok[i],
-                "codexCost": lvl_cdx_cost[i],
-                "opencodeTokens": lvl_oc_tok[i],
-                "opencodeCost": lvl_oc_cost[i],
-            }
+        dm = daily_map[day]
+        dm["tokens"] += toks
+        dm["costUsd"] = round(dm["costUsd"] + cost, 2)
+        if prov in ("antigravity", "codex", "opencode"):
+            dm[prov] = round(dm[prov] + cost, 2)
+        else:
+            dm["other"] = round(dm["other"] + cost, 2)
 
-        # Calculate streaks up to today
-        past_days = [x for x in ordered_days if not x["isFuture"]]
-        active_days = sum(1 for x in past_days if x["tokens"] > 0)
-        longest_streak = 0
-        run = 0
-        for x in past_days:
-            if x["tokens"] > 0:
-                run += 1
-                if run > longest_streak:
-                    longest_streak = run
-            else:
-                run = 0
-        current_streak = 0
-        for x in reversed(past_days):
-            if x["tokens"] > 0:
-                current_streak += 1
-            else:
-                # Allow today having 0 if yesterday was active
-                if x["day"] == today_str and current_streak == 0:
-                    continue
-                break
+    for bname in ("today", "last7d", "last30d"):
+        for prov, bp in out[bname]["byProvider"].items():
+            u0, c0 = cache_acc[bname].get(prov, (0, 0))
+            denom = u0 + c0
+            if denom > 0:
+                bp["cacheHitRate"] = round((c0 / denom) * 100.0, 1)
 
-        out["heatmap"] = {
-            "weeks": weeks_count,
-            "days": ordered_days,
-            "activeDays": active_days,
-            "currentStreak": current_streak,
-            "longestStreak": longest_streak,
-            "totalTokens": sum(x["tokens"] for x in past_days),
-            "totalCostUsd": round(sum(x["costUsd"] for x in past_days), 2),
+    ordered_days = [grid_map[d.strftime("%Y-%m-%d")] for d in all_grid_dates]
+
+    # Compute 0..4 quantile levels for all & per-provider (tokens and cost)
+    lvl_all_tok = _assign_levels([x["tokens"] for x in ordered_days])
+    lvl_all_cost = _assign_levels([x["costUsd"] for x in ordered_days])
+    lvl_agy_tok = _assign_levels([x["antigravityTokens"] for x in ordered_days])
+    lvl_agy_cost = _assign_levels([x["antigravityCost"] for x in ordered_days])
+    lvl_cdx_tok = _assign_levels([x["codexTokens"] for x in ordered_days])
+    lvl_cdx_cost = _assign_levels([x["codexCost"] for x in ordered_days])
+    lvl_oc_tok = _assign_levels([x["opencodeTokens"] for x in ordered_days])
+    lvl_oc_cost = _assign_levels([x["opencodeCost"] for x in ordered_days])
+
+    for i, item in enumerate(ordered_days):
+        item["levels"] = {
+            "allTokens": lvl_all_tok[i],
+            "allCost": lvl_all_cost[i],
+            "antigravityTokens": lvl_agy_tok[i],
+            "antigravityCost": lvl_agy_cost[i],
+            "codexTokens": lvl_cdx_tok[i],
+            "codexCost": lvl_cdx_cost[i],
+            "opencodeTokens": lvl_oc_tok[i],
+            "opencodeCost": lvl_oc_cost[i],
         }
-        out["dailyTrend"] = [daily_map[d] for d in days_7]
-        out["topModels7d"] = sorted(model_map.values(), key=lambda x: (-x["costUsd"], -x["tokens"]))[:8]
-        gross_7d = out["last7d"]["costUsd"] + out["last7d"]["cacheSavingsUsd"]
-        out["cacheEfficiency7d"] = round((out["last7d"]["cacheSavingsUsd"] / gross_7d) * 100.0, 1) if gross_7d > 0 else 0.0
+
+    # Calculate streaks up to today
+    past_days = [x for x in ordered_days if not x["isFuture"]]
+    active_days = sum(1 for x in past_days if x["tokens"] > 0)
+    longest_streak = 0
+    run = 0
+    for x in past_days:
+        if x["tokens"] > 0:
+            run += 1
+            if run > longest_streak:
+                longest_streak = run
+        else:
+            run = 0
+    current_streak = 0
+    for x in reversed(past_days):
+        if x["tokens"] > 0:
+            current_streak += 1
+        else:
+            # Allow today having 0 if yesterday was active
+            if x["day"] == today_str and current_streak == 0:
+                continue
+            break
+
+    out["heatmap"] = {
+        "weeks": weeks_count,
+        "days": ordered_days,
+        "activeDays": active_days,
+        "currentStreak": current_streak,
+        "longestStreak": longest_streak,
+        "totalTokens": sum(x["tokens"] for x in past_days),
+        "totalCostUsd": round(sum(x["costUsd"] for x in past_days), 2),
+    }
+    out["dailyTrend"] = [daily_map[d] for d in days_7]
+    out["dailyTrend30d"] = [daily_30_map[d] for d in days_30]
+    out["topModelsToday"] = sorted(model_map_today.values(), key=lambda x: (-x["costUsd"], -x["tokens"]))[:8]
+    out["topModels7d"] = sorted(model_map_7d.values(), key=lambda x: (-x["costUsd"], -x["tokens"]))[:8]
+    out["topModels30d"] = sorted(model_map_30d.values(), key=lambda x: (-x["costUsd"], -x["tokens"]))[:8]
+    gross_7d = out["last7d"]["costUsd"] + out["last7d"]["cacheSavingsUsd"]
+    out["cacheEfficiency7d"] = round((out["last7d"]["cacheSavingsUsd"] / gross_7d) * 100.0, 1) if gross_7d > 0 else 0.0
     return out
 
 
@@ -1295,6 +1393,43 @@ def _rates_at(rate_entry: Dict[str, Any], speed: str, totals: Tuple[int, int, in
     return base_rates.get(speed) or rate_entry.get(speed) or base
 
 
+def _file_sig(path: Path) -> Optional[List[int]]:
+    try:
+        st = path.stat()
+        return [int(st.st_mtime_ns), int(st.st_size)]
+    except OSError:
+        return None
+
+
+def _load_rates_table() -> Dict[str, Dict[str, Any]]:
+    rates_path = T3_USERDATA / "usage-model-rates.json"
+    sig = _file_sig(rates_path)
+    if sig is None:
+        return {}
+    try:
+        if RATES_CACHE_FILE.exists():
+            cached = json.loads(RATES_CACHE_FILE.read_text(encoding="utf-8"))
+            if cached.get("sig") == sig and isinstance(cached.get("table"), dict):
+                return cached["table"]
+    except Exception:
+        pass
+    try:
+        rates_doc = json.loads(rates_path.read_text(encoding="utf-8")).get("document") or {}
+        table = _parse_rate_table(rates_doc)
+    except Exception:
+        return {}
+    if table:
+        try:
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=str(CACHE_DIR), prefix="rates.", suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"sig": sig, "table": table}, f, separators=(",", ":"))
+            os.replace(tmp, RATES_CACHE_FILE)
+        except Exception:
+            pass
+    return table
+
+
 def _aggregate_t3_raw_usage(cutoff_day: str, today_str: str) -> Dict[str, List[Dict[str, Any]]]:
     """Aggregate per-day usage buckets directly from T3 Code's raw local caches.
 
@@ -1302,31 +1437,26 @@ def _aggregate_t3_raw_usage(cutoff_day: str, today_str: str) -> Dict[str, List[D
     <0.3% on overlapping days, which lets QuotaPulse show fresh today / last-7d data
     even when T3 Code's summary cache has not been rebuilt for days.
     """
-    rates_path = T3_USERDATA / "usage-model-rates.json"
-    if not rates_path.exists():
-        return {}
-    try:
-        rates_doc = json.loads(rates_path.read_text(encoding="utf-8")).get("document") or {}
-        rates_table = _parse_rate_table(rates_doc)
-    except Exception:
-        return {}
+    rates_table = _load_rates_table()
     if not rates_table:
         return {}
 
     tz = dt.datetime.now().astimezone().tzinfo
     try:
         start_dt = dt.datetime.strptime(cutoff_day, "%Y-%m-%d").replace(tzinfo=tz)
+        today_dt = dt.datetime.strptime(today_str, "%Y-%m-%d").date()
+        end_dt = dt.datetime.combine(today_dt + dt.timedelta(days=1), dt.time.min, tzinfo=tz)
     except Exception:
         return {}
     start_ms = start_dt.timestamp() * 1000.0
-    end_ms = (start_dt + dt.timedelta(days=3)).timestamp() * 1000.0  # guard against wild clock values
+    end_ms = end_dt.timestamp() * 1000.0
 
     # day -> [buckets]
     by_day: Dict[str, Dict[Tuple[str, str], Dict[str, Any]]] = {}
 
     def day_of(ts: Any) -> Optional[str]:
         f = _finite_num(ts)
-        if f is None or f < start_ms or f > end_ms + 86400 * 1000 * 140:
+        if f is None or f < start_ms or f >= end_ms:
             return None
         try:
             d = dt.datetime.fromtimestamp(f / 1000.0, tz)
@@ -1619,6 +1749,42 @@ def _aggregate_t3_raw_usage(cutoff_day: str, today_str: str) -> Dict[str, List[D
     return result
 
 
+def _load_or_aggregate_t3_raw_usage(cutoff_day: str, today_str: str) -> Dict[str, List[Dict[str, Any]]]:
+    sigs = {
+        "rates": _file_sig(T3_USERDATA / "usage-model-rates.json"),
+        "scan": _file_sig(T3_USERDATA / "usage-scan-cache-v18.json"),
+        "agy": _file_sig(T3_USERDATA / "usage-antigravity-cache-v1.json"),
+        "oc": _file_sig(T3_USERDATA / "usage-opencode-cache-v1.json"),
+    }
+    try:
+        if T3_RAW_MEMO_FILE.exists():
+            memo = json.loads(T3_RAW_MEMO_FILE.read_text(encoding="utf-8"))
+            if (
+                memo.get("cutoff") == cutoff_day
+                and memo.get("today") == today_str
+                and memo.get("sigs") == sigs
+                and isinstance(memo.get("byDay"), dict)
+            ):
+                return memo["byDay"]
+    except Exception:
+        pass
+    by_day = _aggregate_t3_raw_usage(cutoff_day, today_str)
+    if by_day:
+        try:
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=str(CACHE_DIR), prefix="t3memo.", suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(
+                    {"cutoff": cutoff_day, "today": today_str, "sigs": sigs, "byDay": by_day},
+                    f,
+                    separators=(",", ":"),
+                )
+            os.replace(tmp, T3_RAW_MEMO_FILE)
+        except Exception:
+            pass
+    return by_day
+
+
 def _empty_t3_summary() -> Dict[str, Any]:
     return {
         "available": False,
@@ -1632,6 +1798,7 @@ def _empty_t3_summary() -> Dict[str, Any]:
         "last30d": {"tokens": 0, "costUsd": 0.0, "cacheSavingsUsd": 0.0, "sessions": 0, "byProvider": {}},
         "cacheEfficiency7d": 0.0,
         "dailyTrend": [],
+        "dailyTrend30d": [],
         "heatmap": {
             "weeks": 20,
             "days": [],
@@ -1641,7 +1808,9 @@ def _empty_t3_summary() -> Dict[str, Any]:
             "totalTokens": 0,
             "totalCostUsd": 0.0,
         },
+        "topModelsToday": [],
         "topModels7d": [],
+        "topModels30d": [],
     }
 
 
@@ -1701,7 +1870,7 @@ def read_t3_usage_summary() -> Dict[str, Any]:
         raw_start = cutoff_day or (today_date - dt.timedelta(days=139)).strftime("%Y-%m-%d")
         if raw_start > today_str:
             raw_start = today_str
-        raw_by_day = _aggregate_t3_raw_usage(raw_start, today_str)
+        raw_by_day = _load_or_aggregate_t3_raw_usage(raw_start, today_str)
 
     merged: List[Dict[str, Any]] = []
     replaced_days: List[str] = []
@@ -1801,6 +1970,11 @@ def compute_history_trend(snapshot: Dict[str, Any], history_rows: List[Dict[str,
     now_ms = float(snapshot.get("collectedEpochMs") or time.time() * 1000)
     window_ms = 24 * 3600 * 1000.0
     bucket_ms = window_ms / 24.0
+    head_win_map = {
+        p["id"]: p.get("headlineWindowId")
+        for p in (snapshot.get("providers") or [])
+        if isinstance(p, dict) and p.get("id")
+    }
     out: Dict[str, Any] = {}
     for item in snapshot.get("menuBarSummary") or []:
         pid = item.get("id")
@@ -1808,37 +1982,43 @@ def compute_history_trend(snapshot: Dict[str, Any], history_rows: List[Dict[str,
         if not pid or cur is None:
             continue
         cur = float(cur)
+        cur_wid = head_win_map.get(pid)
         pts: List[Tuple[float, float]] = []
         for row in history_rows:
             ts = float(row["ts"])
-            val = row["m"].get(pid)
-            if val is None or ts < now_ms - window_ms or ts > now_ms + 5000:
+            if ts < now_ms - window_ms or ts > now_ms + 5000:
                 continue
+            wmap = row.get("w")
+            if isinstance(wmap, dict) and cur_wid and wmap.get(pid) and wmap.get(pid) != cur_wid:
+                continue
+            val = row["m"].get(pid)
             if isinstance(val, (int, float)):
                 pts.append((ts, float(val)))
         pts.append((now_ms, cur))
         pts.sort(key=lambda p: p[0])
 
-        # Burn since most recent reset (remaining jumped up) within the 24h window
-        burn = 0.0
-        start_ts = pts[-1][0]
+        # Find most recent reset or discontinuity within the 24h window
+        start_idx = 0
         reset_ts: Optional[float] = None
         for i in range(len(pts) - 1, 0, -1):
             t1, v1 = pts[i]
             t0, v0 = pts[i - 1]
             if v1 - v0 > 6.0:
                 reset_ts = t1
+                start_idx = i
                 break
-            # A large drop between two samples taken minutes apart is a window/metric
-            # switch (or manual reset), not real burn — restart the trend from here.
+            # Large drop minutes apart is a window/metric switch — restart cleanly here.
             if (v0 - v1) > 8.0 and (t1 - t0) < 20 * 60 * 1000:
                 reset_ts = t1
+                start_idx = i
                 break
-            if v1 <= v0:
-                burn += v0 - v1
-            start_ts = t0
+
+        active_pts = pts[start_idx:] if reset_ts is not None else pts
+        start_ts, start_val = active_pts[0]
+        # Net depletion over active cycle (avoids double-counting sliding-window micro bounces)
+        burn = max(0.0, start_val - cur)
         span_hours = max(0.0, (now_ms - start_ts) / 3600000.0)
-        rate = (burn / span_hours) if span_hours >= 0.5 and burn > 0 else 0.0
+        rate = (burn / span_hours) if span_hours >= 0.5 and burn > 0.05 else 0.0
         eta_hours: Optional[float] = None
         will_hit_before_reset = False
         if rate > 0.05 and cur > 0:
@@ -1848,9 +2028,10 @@ def compute_history_trend(snapshot: Dict[str, Any], history_rows: List[Dict[str,
                 reset_hours = (reset_dt - now_utc()).total_seconds() / 3600.0
                 will_hit_before_reset = 0 < eta_hours < reset_hours
 
-        # Downsample to <= 24 hourly buckets over the last 24h for a crisp sparkline
+        # Sparkline shows the active cycle when >=2 post-reset samples exist; avoids misleading pre-switch cliffs
+        spark_pts = active_pts if (reset_ts is None or len(active_pts) >= 2) else active_pts
         buckets: Dict[int, List[float]] = {}
-        for ts, v in pts:
+        for ts, v in spark_pts:
             b = int((ts - (now_ms - window_ms)) // bucket_ms)
             buckets[b] = [ts, round(v, 2)]
         points = [{"t": round(v[0]), "v": v[1]} for _, v in sorted(buckets.items())][-24:]
@@ -1873,13 +2054,14 @@ def collect_all(skip_providers: Optional[set] = None, extra_providers: Optional[
     extras_list = [e for e in (extra_providers or []) if e in EXTRA_PROVIDER_META and e not in skip]
     prev_snap = read_cached() or {}
     prev_by_id = {p.get("id"): p for p in (prev_snap.get("providers") or []) if isinstance(p, dict)}
+    codexbar_bin = _find_codexbar_bin()
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, 4 + len(extras_list))) as pool:
         f_agy = None if "antigravity" in skip else pool.submit(fetch_agy)
         f_codex = None if "codex" in skip else pool.submit(fetch_codex)
-        f_oc = None if "opencode" in skip else pool.submit(fetch_opencode)
+        f_oc = None if "opencode" in skip else pool.submit(fetch_opencode, codexbar_bin)
         f_t3 = pool.submit(read_t3_usage_summary)
-        f_extras = {eid: pool.submit(fetch_codexbar_extra, eid) for eid in extras_list}
+        f_extras = {eid: pool.submit(fetch_codexbar_extra, eid, codexbar_bin) for eid in extras_list}
 
         agy = f_agy.result() if f_agy else _make_skipped_provider("antigravity", "AGY", "Antigravity", prev_by_id.get("antigravity"))
         codex = f_codex.result() if f_codex else _make_skipped_provider("codex", "CDX", "Codex", prev_by_id.get("codex"))
@@ -1906,10 +2088,14 @@ def collect_all(skip_providers: Optional[set] = None, extra_providers: Optional[
     # Attach T3 today/7d stats onto each provider for convenience
     for p in all_providers:
         pid = p["id"]
+        t0_prov = (t3["today"]["byProvider"]).get(pid, {"tokens": 0, "costUsd": 0.0, "cacheSavingsUsd": 0.0, "sessions": 0})
+        t7_prov = (t3["last7d"]["byProvider"]).get(pid, {"tokens": 0, "costUsd": 0.0, "cacheSavingsUsd": 0.0, "sessions": 0})
         p["t3Usage"] = {
-            "today": (t3["today"]["byProvider"]).get(pid, {"tokens": 0, "costUsd": 0.0, "cacheSavingsUsd": 0.0, "sessions": 0}),
-            "last7d": (t3["last7d"]["byProvider"]).get(pid, {"tokens": 0, "costUsd": 0.0, "cacheSavingsUsd": 0.0, "sessions": 0}),
+            "today": t0_prov,
+            "last7d": t7_prov,
         }
+        if (p.get("extras") or {}).get("cacheHitRate") is None and t7_prov.get("cacheHitRate") is not None:
+            p.setdefault("extras", {})["cacheHitRate"] = t7_prov["cacheHitRate"]
 
     # Build quick menu bar summary
     def headline_metrics(p: Dict[str, Any]) -> Dict[str, Any]:
@@ -1967,6 +2153,11 @@ def write_cache(snapshot: Dict[str, Any]) -> None:
 def append_history(snapshot: Dict[str, Any]) -> None:
     try:
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        head_wins = {
+            p["id"]: p.get("headlineWindowId")
+            for p in (snapshot.get("providers") or [])
+            if isinstance(p, dict) and p.get("id") and p.get("headlineWindowId")
+        }
         row = {
             "ts": snapshot["collectedEpochMs"],
             "m": {
@@ -1974,6 +2165,7 @@ def append_history(snapshot: Dict[str, Any]) -> None:
                 for item in snapshot["menuBarSummary"]
                 if item["remainingPercent"] is not None
             },
+            "w": head_wins,
         }
         with open(HISTORY_FILE, "a", encoding="utf-8") as f:
             f.write(json.dumps(row) + "\n")
@@ -2000,6 +2192,16 @@ def read_cached() -> Optional[Dict[str, Any]]:
 
 
 def main() -> int:
+    def _on_sig(signum: int, _frame: Any) -> None:
+        _terminate_active_procs()
+        raise SystemExit(128 + signum)
+
+    for _sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(_sig, _on_sig)
+        except Exception:
+            pass
+
     parser = argparse.ArgumentParser(description="QuotaPulse local quota collector")
     parser.add_argument("--cached", action="store_true", help="Return cached snapshot if present, else fetch live")
     parser.add_argument("--pretty", action="store_true", help="Pretty-print JSON output")

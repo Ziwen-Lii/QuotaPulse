@@ -30,13 +30,15 @@ APP_BUNDLE = ROOT / "build" / "QuotaPulse.app"
 def print_agents_terminal(ping: bool = False) -> None:
     cmd = ["/usr/bin/python3", str(AGENT_HUB), "--scan"] + (["--ping"] if ping else [])
     data = json.loads(subprocess.check_output(cmd, text=True))
-    print(f"\n\033[1mQuotaPulse 3.1 · Multi-Agent Hub\033[0m \033[90m({data.get('durationMs', 0)}ms)\033[0m")
+    proxy_txt = f" · Proxy {data['systemProxy']}" if data.get("systemProxy") else ""
+    print(f"\n\033[1mQuotaPulse 3.2 · Multi-Agent Hub\033[0m \033[90m({data.get('durationMs', 0)}ms{proxy_txt})\033[0m")
     print("\033[90m" + "─" * 64 + "\033[0m")
     for a in data.get("agents") or []:
         st = a.get("endpointStatus") or "configured"
-        dot = "\033[32m●\033[0m" if st in ("online", "configured") else "\033[31m●\033[0m"
+        dot = "\033[32m●\033[0m" if st in ("online", "configured") else ("\033[33m●\033[0m" if st == "timeout" else "\033[31m●\033[0m")
         eff = f" [{a['reasoningEffort']}]" if a.get("reasoningEffort") else ""
-        ep = f"  \033[90m{a['endpoint']} ({st})\033[0m" if a.get("endpoint") else ""
+        lat = f" {a['latencyMs']}ms" if a.get("latencyMs") is not None else ""
+        ep = f"  \033[90m{a['endpoint']} ({st}{lat})\033[0m" if a.get("endpoint") else ""
         print(f" {dot} \033[1m{a['name']:<22}\033[0m {a.get('activeModel') or 'default'}{eff}{ep}")
         print(f"   \033[90mMCP: {a.get('mcpCount', 0)}  ·  Skills: {a.get('skillCount', 0)}  ·  Profiles: {len(a.get('profiles') or [])}\033[0m")
     sc = data.get("skillCounts") or {}
@@ -60,7 +62,7 @@ def ansi_bar(pct: float, width: int = 18) -> str:
 
 
 def print_terminal(snap: dict) -> None:
-    print(f"\n\033[1mQuotaPulse 3.1\033[0m \033[90m· {snap.get('collectedAt', '')}\033[0m")
+    print(f"\n\033[1mQuotaPulse 3.2\033[0m \033[90m· {snap.get('collectedAt', '')}\033[0m")
     print("\033[90m" + "─" * 58 + "\033[0m")
     rec = snap.get("recommendation") or {}
     if rec.get("headline"):
@@ -84,9 +86,10 @@ def print_terminal(snap: dict) -> None:
         hm = t3.get("heatmap") or {}
         streak_txt = f" · 活跃 {hm.get('activeDays', 0)}天 / 连续 {hm.get('currentStreak', 0)}天" if hm else ""
         fresh = " · 原始日志实时补齐" if t3.get("rawAugmented") else ""
+        m30 = f" · 30日 ${t3['last30d']['costUsd']:.0f}" if t3.get("last30d") else ""
         print(
             f"\033[90m本机用量: 今日 ${t3['today']['costUsd']:.2f} · "
-            f"7日 ${t3['last7d']['costUsd']:.2f} · 缓存节省 ${t3['last7d']['cacheSavingsUsd']:.2f}{streak_txt}{fresh}\033[0m\n"
+            f"7日 ${t3['last7d']['costUsd']:.2f}{m30} · 缓存节省 ${t3['last7d']['cacheSavingsUsd']:.2f}{streak_txt}{fresh}\033[0m\n"
         )
 
 

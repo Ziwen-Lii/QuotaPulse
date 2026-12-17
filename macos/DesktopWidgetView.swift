@@ -5,6 +5,18 @@ import SwiftUI
 // Zero permanent clutter buttons; right-click or hover top-right ••• for menu.
 // ============================================================================
 
+private struct WidgetCountdownLabel: View {
+    let resetsAt: String?
+    @ObservedObject var clock: QuotaClock
+    let color: Color
+
+    var body: some View {
+        Text("· \(QPFormat.countdown(resetsAt, now: clock.now))")
+            .font(.system(size: 10).monospacedDigit())
+            .foregroundColor(color)
+    }
+}
+
 struct DesktopWidgetRootView: View {
     @ObservedObject var store: QuotaStore
     @Environment(\.colorScheme) private var systemScheme
@@ -25,7 +37,12 @@ struct DesktopWidgetRootView: View {
         store.widgetLayout == .pill ? 18 : 20
     }
 
+    private var displayedProviders: [ProviderQuota] {
+        Array(store.visibleProviders.prefix(store.widgetLayout == .pill ? 5 : 4))
+    }
+
     var body: some View {
+        let size = Self.panelSize(for: store.widgetLayout, providerCount: displayedProviders.count)
         ZStack(alignment: .topTrailing) {
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .fill(tokens.canvasOverlay.opacity(store.widgetOpacity))
@@ -67,17 +84,30 @@ struct DesktopWidgetRootView: View {
                 .help("右键或点击切换大小、风格与层级")
             }
         }
-        .frame(width: store.widgetLayout.size.width, height: store.widgetLayout.size.height)
+        .frame(width: size.width, height: size.height)
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         .onHover { isHovered = $0 }
         .preferredColorScheme(store.style.preferredColorScheme)
+    }
+
+    static func panelSize(for layout: WidgetLayoutMode, providerCount: Int) -> NSSize {
+        let extraRows = max(0, min(4, providerCount) - 3)
+        switch layout {
+        case .pill:
+            let w = max(340, 392 + CGFloat(max(0, providerCount - 3)) * 96)
+            return NSSize(width: w, height: 36)
+        case .medium:
+            return NSSize(width: 338, height: 248 + CGFloat(extraRows) * 23)
+        case .large:
+            return NSSize(width: 358, height: 366 + CGFloat(extraRows) * 32)
+        }
     }
 
     // MARK: - 1. Floating Dynamic Capsule (Pill Strip)
 
     private var pillBody: some View {
         HStack(spacing: 11) {
-            let providers = store.visibleProviders
+            let providers = displayedProviders
             ForEach(Array(providers.enumerated()), id: \.element.id) { idx, p in
                 if idx > 0 {
                     Rectangle()
@@ -121,35 +151,41 @@ struct DesktopWidgetRootView: View {
         VStack(alignment: .leading, spacing: 9) {
             // Compact live meters (1 clean row per provider)
             VStack(spacing: 7) {
-                ForEach(store.visibleProviders) { p in
+                ForEach(displayedProviders) { p in
                     let head = p.headlineWindow
                     let val = store.metricValue(head)
                     let col = tokens.providerColor(p.id, remaining: head?.remainingPercent)
-                    HStack(spacing: 8) {
-                        Circle()
-                            .fill(col)
-                            .frame(width: 6.5, height: 6.5)
+                    Button {
+                        store.onRequestOpenPopover?()
+                    } label: {
+                        HStack(spacing: 8) {
+                            Circle()
+                                .fill(col)
+                                .frame(width: 6.5, height: 6.5)
 
-                        Text(p.name)
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundColor(tokens.primaryText)
-                            .frame(width: 86, alignment: .leading)
-                            .lineLimit(1)
+                            Text(p.name)
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundColor(tokens.primaryText)
+                                .frame(width: 86, alignment: .leading)
+                                .lineLimit(1)
 
-                        QuotaProgressBar(
-                            fraction: (val ?? 0) / 100.0,
-                            paceMarker: head?.pace?.expectedUsedPercent.map { (store.showRemaining ? (100.0 - $0) : $0) / 100.0 },
-                            fillColor: col,
-                            trackColor: tokens.trackFill,
-                            markerColor: tokens.primaryText.opacity(0.65),
-                            height: 4.5
-                        )
+                            QuotaProgressBar(
+                                fraction: (val ?? 0) / 100.0,
+                                paceMarker: head?.pace?.expectedUsedPercent.map { (store.showRemaining ? (100.0 - $0) : $0) / 100.0 },
+                                fillColor: col,
+                                trackColor: tokens.trackFill,
+                                markerColor: tokens.primaryText.opacity(0.65),
+                                height: 4.5
+                            )
 
-                        Text(val.map { "\(Int(round($0)))%" } ?? "--")
-                            .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                            .foregroundColor(tokens.primaryText)
-                            .frame(width: 34, alignment: .trailing)
+                            Text(val.map { "\(Int(round($0)))%" } ?? "--")
+                                .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                                .foregroundColor(tokens.primaryText)
+                                .frame(width: 34, alignment: .trailing)
+                        }
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
                 }
             }
 
@@ -177,37 +213,41 @@ struct DesktopWidgetRootView: View {
     private var largeWidgetBody: some View {
         VStack(alignment: .leading, spacing: 10) {
             VStack(spacing: 8) {
-                ForEach(store.visibleProviders) { p in
+                ForEach(displayedProviders) { p in
                     let head = p.headlineWindow
                     let val = store.metricValue(head)
                     let col = tokens.providerColor(p.id, remaining: head?.remainingPercent)
-                    VStack(alignment: .leading, spacing: 3.5) {
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Circle()
-                                .fill(col)
-                                .frame(width: 6.5, height: 6.5)
-                            Text(p.name)
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundColor(tokens.primaryText)
-                            if let head = head {
-                                Text("· \(QPFormat.countdown(head.resetsAt, now: store.nowTick))")
-                                    .font(.system(size: 10).monospacedDigit())
-                                    .foregroundColor(tokens.tertiaryText)
+                    Button {
+                        store.onRequestOpenCommandCenter?(.quota)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 3.5) {
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                Circle()
+                                    .fill(col)
+                                    .frame(width: 6.5, height: 6.5)
+                                Text(p.name)
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundColor(tokens.primaryText)
+                                if let head = head {
+                                    WidgetCountdownLabel(resetsAt: head.resetsAt, clock: store.clock, color: tokens.tertiaryText)
+                                }
+                                Spacer()
+                                Text(val.map { "\(Int(round($0)))%" } ?? "--")
+                                    .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                                    .foregroundColor(tokens.primaryText)
                             }
-                            Spacer()
-                            Text(val.map { "\(Int(round($0)))%" } ?? "--")
-                                .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
-                                .foregroundColor(tokens.primaryText)
+                            QuotaProgressBar(
+                                fraction: (val ?? 0) / 100.0,
+                                paceMarker: head?.pace?.expectedUsedPercent.map { (store.showRemaining ? (100.0 - $0) : $0) / 100.0 },
+                                fillColor: col,
+                                trackColor: tokens.trackFill,
+                                markerColor: tokens.primaryText.opacity(0.65),
+                                height: 4.5
+                            )
                         }
-                        QuotaProgressBar(
-                            fraction: (val ?? 0) / 100.0,
-                            paceMarker: head?.pace?.expectedUsedPercent.map { (store.showRemaining ? (100.0 - $0) : $0) / 100.0 },
-                            fillColor: col,
-                            trackColor: tokens.trackFill,
-                            markerColor: tokens.primaryText.opacity(0.65),
-                            height: 4.5
-                        )
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
                 }
             }
 
