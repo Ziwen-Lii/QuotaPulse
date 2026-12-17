@@ -33,7 +33,7 @@ struct CommandCenterRootView: View {
                         Text("QuotaPulse")
                             .font(.system(size: 13.5, weight: .bold))
                             .foregroundColor(tokens.primaryText)
-                        Text("AI 指挥中心 · v3.0")
+                        Text("AI 指挥中心 · v3.1")
                             .font(.system(size: 9.5))
                             .foregroundColor(tokens.tertiaryText)
                     }

@@ -30,7 +30,7 @@ APP_BUNDLE = ROOT / "build" / "QuotaPulse.app"
 def print_agents_terminal(ping: bool = False) -> None:
     cmd = ["/usr/bin/python3", str(AGENT_HUB), "--scan"] + (["--ping"] if ping else [])
     data = json.loads(subprocess.check_output(cmd, text=True))
-    print(f"\n\033[1mQuotaPulse 3.0 · Multi-Agent Hub\033[0m \033[90m({data.get('durationMs', 0)}ms)\033[0m")
+    print(f"\n\033[1mQuotaPulse 3.1 · Multi-Agent Hub\033[0m \033[90m({data.get('durationMs', 0)}ms)\033[0m")
     print("\033[90m" + "─" * 64 + "\033[0m")
     for a in data.get("agents") or []:
         st = a.get("endpointStatus") or "configured"
@@ -60,8 +60,12 @@ def ansi_bar(pct: float, width: int = 18) -> str:
 
 
 def print_terminal(snap: dict) -> None:
-    print(f"\n\033[1mQuotaPulse\033[0m \033[90m· {snap.get('collectedAt', '')}\033[0m")
+    print(f"\n\033[1mQuotaPulse 3.1\033[0m \033[90m· {snap.get('collectedAt', '')}\033[0m")
     print("\033[90m" + "─" * 58 + "\033[0m")
+    rec = snap.get("recommendation") or {}
+    if rec.get("headline"):
+        caution = f"  \033[33m⚠ {rec['caution']}\033[0m" if rec.get("caution") else ""
+        print(f"\033[1m★ {rec['headline']}\033[0m{caution}\n")
     for p in snap.get("providers") or []:
         plan = f" [{p['plan']}]" if p.get("plan") else ""
         print(f"\033[1m{p['name']}\033[0m\033[90m{plan} · {p.get('account') or p.get('source')}\033[0m")
@@ -79,9 +83,10 @@ def print_terminal(snap: dict) -> None:
     if t3.get("available"):
         hm = t3.get("heatmap") or {}
         streak_txt = f" · 活跃 {hm.get('activeDays', 0)}天 / 连续 {hm.get('currentStreak', 0)}天" if hm else ""
+        fresh = " · 原始日志实时补齐" if t3.get("rawAugmented") else ""
         print(
-            f"\033[90mT3 Code 统计: 今日 ${t3['today']['costUsd']:.2f} · "
-            f"7日 ${t3['last7d']['costUsd']:.2f} · 缓存节省 ${t3['last7d']['cacheSavingsUsd']:.2f}{streak_txt}\033[0m\n"
+            f"\033[90m本机用量: 今日 ${t3['today']['costUsd']:.2f} · "
+            f"7日 ${t3['last7d']['costUsd']:.2f} · 缓存节省 ${t3['last7d']['cacheSavingsUsd']:.2f}{streak_txt}{fresh}\033[0m\n"
         )
 
 

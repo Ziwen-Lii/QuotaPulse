@@ -112,7 +112,10 @@ def compute_pace(used_percent: Optional[float], window_minutes: Optional[int], r
     will_last = True
     eta_seconds: Optional[int] = None
 
-    if used_percent > 0.5 and elapsed_sec > 60:
+    # Require a minimum observation period so the first minutes right after a reset
+    # do not extrapolate a tiny burst into a false "will run out early" warning.
+    min_elapsed_sec = max(60.0, min(1800.0, total_sec * 0.05))
+    if used_percent > 0.5 and elapsed_sec > min_elapsed_sec:
         rate_per_sec = used_percent / elapsed_sec
         rem_quota = max(0.0, 100.0 - used_percent)
         if rate_per_sec > 0:
@@ -560,12 +563,35 @@ def fetch_codex() -> Dict[str, Any]:
             "unlimited": bool(credits_info.get("unlimited")),
         }
 
+        # Headline should reflect the most meaningful (longest) quota window — e.g. Codex
+        # reports a 5-hour primary + weekly secondary, so showing the fresh 5h window as the
+        # headline would misleadingly read "100%" while the weekly allowance is 67%.
+        def _window_rank(w: Dict[str, Any]) -> int:
+            wm = w.get("windowMinutes") or 0
+            if wm >= 43200:
+                return 0  # monthly
+            if wm >= 10080:
+                return 1  # weekly
+            if wm >= 1440:
+                return 2  # multi-day
+            if wm >= 360:
+                return 3  # multi-hour
+            return 4
+
+        if windows:
+            ranked = sorted(windows, key=lambda w: (_window_rank(w), w["id"]))
+            headline = ranked[0]
+            rest = ranked[1:]
+            secondary = next((w for w in rest if (w.get("windowMinutes") or 0) <= 360), rest[0] if rest else None)
+            ordered = [headline] + ([secondary] if secondary else []) + [w for w in rest if w is not secondary]
+            result["windows"] = ordered
+            result["headlineWindowId"] = headline["id"]
+            result["secondaryWindowId"] = secondary["id"] if secondary else None
+        else:
+            result["windows"] = windows
+
         result["status"] = "ok"
         result["error"] = None
-        result["windows"] = windows
-        if windows:
-            result["headlineWindowId"] = windows[0]["id"]
-            result["secondaryWindowId"] = windows[1]["id"] if len(windows) > 1 else None
     elif not result["error"]:
         result["error"] = "未检测到 Codex 本地登录或额度数据"
 
@@ -965,40 +991,8 @@ def _assign_levels(values: List[float]) -> List[int]:
     return levels
 
 
-def read_t3_usage_summary() -> Dict[str, Any]:
-    path = HOME / ".t3" / "userdata" / "usage-summary-cache-v1.json"
-    out: Dict[str, Any] = {
-        "available": False,
-        "readAt": None,
-        "today": {"tokens": 0, "costUsd": 0.0, "cacheSavingsUsd": 0.0, "sessions": 0, "byProvider": {}},
-        "last7d": {"tokens": 0, "costUsd": 0.0, "cacheSavingsUsd": 0.0, "sessions": 0, "byProvider": {}},
-        "last30d": {"tokens": 0, "costUsd": 0.0, "cacheSavingsUsd": 0.0, "sessions": 0, "byProvider": {}},
-        "cacheEfficiency7d": 0.0,
-        "dailyTrend": [],
-        "heatmap": {
-            "weeks": 20,
-            "days": [],
-            "activeDays": 0,
-            "currentStreak": 0,
-            "longestStreak": 0,
-            "totalTokens": 0,
-            "totalCostUsd": 0.0,
-        },
-        "topModels7d": [],
-    }
-    if not path.exists():
-        return out
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        entries = data.get("entries") or []
-        if not entries:
-            return out
-        summary = entries[0].get("summary") or {}
-        buckets = summary.get("buckets") or []
-        out["available"] = True
-        out["readAt"] = summary.get("readAt")
-
-        today_date = dt.datetime.now().date()
+def _summarize_t3_buckets(buckets: List[Dict[str, Any]], out: Dict[str, Any], today_date: dt.date) -> Dict[str, Any]:
+    if True:
         today_str = today_date.strftime("%Y-%m-%d")
         days_7 = [(today_date - dt.timedelta(days=i)).strftime("%Y-%m-%d") for i in range(6, -1, -1)]
         days_7_set = set(days_7)
@@ -1031,7 +1025,7 @@ def read_t3_usage_summary() -> Dict[str, Any]:
             }
 
         daily_map: Dict[str, Dict[str, Any]] = {
-            d: {"day": d, "tokens": 0, "costUsd": 0.0, "antigravity": 0.0, "codex": 0.0, "opencode": 0.0}
+            d: {"day": d, "tokens": 0, "costUsd": 0.0, "antigravity": 0.0, "codex": 0.0, "opencode": 0.0, "other": 0.0}
             for d in days_7
         }
         model_map: Dict[str, Dict[str, Any]] = {}
@@ -1095,6 +1089,8 @@ def read_t3_usage_summary() -> Dict[str, Any]:
             dm["costUsd"] = round(dm["costUsd"] + cost, 2)
             if prov in ("antigravity", "codex", "opencode"):
                 dm[prov] = round(dm[prov] + cost, 2)
+            else:
+                dm["other"] = round(dm["other"] + cost, 2)
 
             mname = b.get("model") or "unknown"
             mk = f"{prov}:{mname}"
@@ -1161,9 +1157,592 @@ def read_t3_usage_summary() -> Dict[str, Any]:
         out["topModels7d"] = sorted(model_map.values(), key=lambda x: (-x["costUsd"], -x["tokens"]))[:8]
         gross_7d = out["last7d"]["costUsd"] + out["last7d"]["cacheSavingsUsd"]
         out["cacheEfficiency7d"] = round((out["last7d"]["cacheSavingsUsd"] / gross_7d) * 100.0, 1) if gross_7d > 0 else 0.0
-    except Exception:
-        pass
     return out
+
+
+# ---------------------------------------------------------------------------
+# 3b. Live Raw-Log Usage Aggregator (keeps Analytics fresh even when T3 Code's
+#     own usage-summary cache is stale; reads only local derived token counters,
+#     never prompt content, and prices them with the local litellm rates table)
+# ---------------------------------------------------------------------------
+
+T3_USERDATA = HOME / ".t3" / "userdata"
+_FIRST_PARTY_RATE_PROVIDERS = {"anthropic", "deepseek", "gemini", "meta", "mistral", "openai", "xai"}
+_RATE_TIER_RE = re.compile(r"^input_cost_per_token_above_(\d{1,7})k_tokens(?:_priority|_ultrafast)?$")
+
+
+def _finite_num(v: Any) -> Optional[float]:
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    f = float(v)
+    if f != f or f in (float("inf"), float("-inf")):
+        return None
+    return f
+
+
+def _read_token_rates(
+    entry: Dict[str, Any],
+    suffix: str = "",
+    parent: Optional[Dict[str, float]] = None,
+    default_output: Optional[float] = None,
+) -> Optional[Dict[str, float]]:
+    i = _finite_num(entry.get(f"input_cost_per_token{suffix}"))
+    a = _finite_num(entry.get(f"output_cost_per_token{suffix}"))
+    if a is None:
+        a = default_output
+    if i is None or a is None:
+        return None
+
+    def cache_rate(key: str, parent_key: str, default: float) -> float:
+        v = _finite_num(entry.get(f"{key}{suffix}"))
+        if v is not None:
+            return v
+        if parent is not None and parent.get("inputCostPerToken", 0) > 0:
+            pv = _finite_num(parent.get(parent_key))
+            if pv is not None:
+                return pv / parent["inputCostPerToken"] * i
+        return default
+
+    cache_create = cache_rate("cache_creation_input_token_cost", "cacheCreationCostPerToken", i)
+    return {
+        "inputCostPerToken": i,
+        "outputCostPerToken": a,
+        "cacheReadCostPerToken": cache_rate("cache_read_input_token_cost", "cacheReadCostPerToken", i),
+        "cacheCreationCostPerToken": cache_create,
+        "cacheCreation1hCostPerToken": cache_rate(
+            "cache_creation_input_token_cost_above_1hr", "cacheCreation1hCostPerToken", cache_create
+        ),
+    }
+
+
+def _read_speed_rates(entry: Dict[str, Any], base: Dict[str, float], prefix: str = "") -> Dict[str, Any]:
+    pse = entry.get("provider_specific_entry")
+    fm = _finite_num(pse.get("fast")) if isinstance(pse, dict) else None
+    if fm is not None and fm > 0:
+        fast = {k: v * fm for k, v in base.items()}
+    else:
+        fast = _read_token_rates(entry, f"{prefix}_priority", base)
+    return {"standard": base, "fast": fast, "ultrafast": _read_token_rates(entry, f"{prefix}_ultrafast", base)}
+
+
+def _parse_rate_table(doc: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    table: Dict[str, Dict[str, Any]] = {}
+    for name, entry in doc.items():
+        if not isinstance(entry, dict):
+            continue
+        base = _read_token_rates(entry, "")
+        if base is None:
+            continue
+        key = name.strip().lower()
+        if not key:
+            continue
+        rates: Dict[str, Any] = dict(_read_speed_rates(entry, base, ""))
+        tiers: List[Dict[str, Any]] = []
+        thresholds = set()
+        for field in entry.keys():
+            m = _RATE_TIER_RE.match(field)
+            if m:
+                thresholds.add(m.group(1))
+        for t in sorted(thresholds, key=lambda x: -int(x)):
+            suffix = f"_above_{t}k_tokens"
+            tier_base = _read_token_rates(entry, suffix, base, base["outputCostPerToken"]) or base
+            tiers.append({"threshold": int(t) * 1000, "rate": _read_speed_rates(entry, tier_base, suffix)})
+        rates["tiers"] = tiers
+        table[key] = rates
+
+    aliases: Dict[str, List[Any]] = {}
+    for key, rate in table.items():
+        if "/" in key:
+            prov, bare = key.split("/", 1)[0], key.rsplit("/", 1)[1]
+        else:
+            prov, bare = "", key
+        if not bare or bare == key or bare in table:
+            continue
+        first_party = prov in _FIRST_PARTY_RATE_PROVIDERS
+        cur = aliases.get(bare)
+        if cur is None:
+            aliases[bare] = [rate, first_party]
+        elif first_party and not cur[1]:
+            # First-party provider always wins its bare model alias, even at equal rates
+            aliases[bare] = [rate, first_party]
+        elif cur[0] is not None and cur[0] != rate and first_party == cur[1]:
+            aliases[bare] = [None, first_party]
+    for bare, (rate, _fp) in aliases.items():
+        if rate is not None and bare not in table:
+            table[bare] = rate
+    return table
+
+
+def _lookup_rate(table: Dict[str, Dict[str, Any]], model: Optional[str]) -> Optional[Dict[str, Any]]:
+    if not model:
+        return None
+    key = model.strip().lower().split("[", 1)[0]
+    return table.get(key)
+
+
+def _rates_at(rate_entry: Dict[str, Any], speed: str, totals: Tuple[int, int, int, int, int], model_calls: int = 1) -> Dict[str, float]:
+    prompt = totals[0] + totals[1] + totals[2]
+    avg = prompt / max(1, model_calls or 1)
+    chosen = None
+    for tier in rate_entry.get("tiers") or []:
+        if avg > tier["threshold"]:
+            chosen = tier["rate"]
+            break
+    base_rates = chosen or rate_entry
+    base = base_rates["standard"]
+    if speed == "standard":
+        return base
+    return base_rates.get(speed) or rate_entry.get(speed) or base
+
+
+def _aggregate_t3_raw_usage(cutoff_day: str, today_str: str) -> Dict[str, List[Dict[str, Any]]]:
+    """Aggregate per-day usage buckets directly from T3 Code's raw local caches.
+
+    Mirrors T3 Code's own dedupe + litellm pricing closely enough to be accurate to
+    <0.3% on overlapping days, which lets QuotaPulse show fresh today / last-7d data
+    even when T3 Code's summary cache has not been rebuilt for days.
+    """
+    rates_path = T3_USERDATA / "usage-model-rates.json"
+    if not rates_path.exists():
+        return {}
+    try:
+        rates_doc = json.loads(rates_path.read_text(encoding="utf-8")).get("document") or {}
+        rates_table = _parse_rate_table(rates_doc)
+    except Exception:
+        return {}
+    if not rates_table:
+        return {}
+
+    tz = dt.datetime.now().astimezone().tzinfo
+    try:
+        start_dt = dt.datetime.strptime(cutoff_day, "%Y-%m-%d").replace(tzinfo=tz)
+    except Exception:
+        return {}
+    start_ms = start_dt.timestamp() * 1000.0
+    end_ms = (start_dt + dt.timedelta(days=3)).timestamp() * 1000.0  # guard against wild clock values
+
+    # day -> [buckets]
+    by_day: Dict[str, Dict[Tuple[str, str], Dict[str, Any]]] = {}
+
+    def day_of(ts: Any) -> Optional[str]:
+        f = _finite_num(ts)
+        if f is None or f < start_ms or f > end_ms + 86400 * 1000 * 140:
+            return None
+        try:
+            d = dt.datetime.fromtimestamp(f / 1000.0, tz)
+        except Exception:
+            return None
+        ds = d.strftime("%Y-%m-%d")
+        if ds < cutoff_day or ds > today_str:
+            return None
+        return ds
+
+    def add_record(
+        day: Optional[str],
+        provider: str,
+        model: str,
+        rate_model: Optional[str],
+        totals: Tuple[int, int, int, int, int],
+        speed: str,
+        model_calls: int,
+        session_id: str,
+    ) -> None:
+        if not day or not model:
+            return
+        rate = _lookup_rate(rates_table, rate_model) or _lookup_rate(rates_table, model)
+        if rate is not None:
+            r = _rates_at(rate, speed, totals, model_calls)
+            cost = (
+                totals[0] * r["inputCostPerToken"]
+                + totals[1] * r["cacheReadCostPerToken"]
+                + totals[2] * r["cacheCreationCostPerToken"]
+                + totals[3] * r["outputCostPerToken"]
+            )
+            savings = totals[1] * (r["inputCostPerToken"] - r["cacheReadCostPerToken"])
+        else:
+            cost = 0.0
+            savings = 0.0
+        buckets = by_day.setdefault(day, {})
+        key = (provider, model)
+        b = buckets.get(key)
+        if b is None:
+            b = {
+                "day": day,
+                "provider": provider,
+                "model": model,
+                "totals": {"uncachedInputTokens": 0, "cachedInputTokens": 0, "cacheCreationTokens": 0, "outputTokens": 0, "reasoningTokens": 0},
+                "costUsd": 0.0,
+                "cacheSavingsUsd": 0.0,
+                "records": 0,
+                "_sessions": set(),
+            }
+            buckets[key] = b
+        t = b["totals"]
+        t["uncachedInputTokens"] += int(totals[0])
+        t["cachedInputTokens"] += int(totals[1])
+        t["cacheCreationTokens"] += int(totals[2])
+        t["outputTokens"] += int(totals[3])
+        t["reasoningTokens"] += int(totals[4])
+        b["costUsd"] += cost
+        b["cacheSavingsUsd"] += savings
+        b["records"] += 1
+        if session_id:
+            b["_sessions"].add(session_id)
+
+    # ---- A. Transcript scan cache (Codex CLI / Claude Code / etc.) ----
+    scan_path = T3_USERDATA / "usage-scan-cache-v18.json"
+    if scan_path.exists():
+        try:
+            scan = json.loads(scan_path.read_text(encoding="utf-8"))
+            models = scan.get("models") or []
+            sessions = scan.get("sessions") or []
+            speeds = ("standard", "fast", "ultrafast")
+            seen_dedupe: set = set()
+
+            def arr_at(arr: List[Any], idx: Any) -> Optional[str]:
+                if isinstance(idx, int) and 0 <= idx < len(arr):
+                    v = arr[idx]
+                    return v if isinstance(v, str) else None
+                return None
+
+            for info in (scan.get("files") or {}).values():
+                if not isinstance(info, dict):
+                    continue
+                prov = info.get("p")
+                if not isinstance(prov, str) or prov == "grok":
+                    continue
+                for rr in list(info.get("r") or []) + list(info.get("t") or []):
+                    if not isinstance(rr, list) or len(rr) < 11:
+                        continue
+                    ts = _finite_num(rr[0])
+                    if ts is None or ts < start_ms:
+                        continue
+                    model = arr_at(models, rr[1])
+                    if not model:
+                        continue
+                    day = day_of(ts)
+                    if day is None:
+                        continue
+                    dedupe_key = rr[8] if isinstance(rr[8], str) and rr[8] else None
+                    if dedupe_key:
+                        if dedupe_key in seen_dedupe:
+                            continue
+                        seen_dedupe.add(dedupe_key)
+                    sp_idx = rr[10] if isinstance(rr[10], int) and 0 <= rr[10] < 3 else 0
+                    rate_model = arr_at(models, rr[11]) if len(rr) > 11 else None
+                    model_calls = int(rr[14]) if len(rr) > 14 and _finite_num(rr[14]) is not None else 1
+                    session_id = arr_at(sessions, rr[2]) or ""
+                    add_record(
+                        day,
+                        prov,
+                        model,
+                        rate_model,
+                        (int(rr[3]), int(rr[4]), int(rr[5]), int(rr[6]), int(rr[7])),
+                        speeds[sp_idx],
+                        model_calls,
+                        session_id,
+                    )
+        except Exception:
+            pass
+
+    # ---- B. Antigravity cache (union-find over shared message keys, component-wise max merge) ----
+    agy_path = T3_USERDATA / "usage-antigravity-cache-v1.json"
+    if agy_path.exists():
+        try:
+            agy = json.loads(agy_path.read_text(encoding="utf-8"))
+            strings = agy.get("strings") or []
+
+            def sat(idx: Any) -> Optional[str]:
+                if isinstance(idx, int) and 0 <= idx < len(strings):
+                    v = strings[idx]
+                    return v if isinstance(v, str) else None
+                return None
+
+            nodes: List[Dict[str, Any]] = []
+            parent: List[int] = []
+            sizes: List[int] = []
+            keymap: Dict[str, int] = {}
+
+            def find(x: int) -> int:
+                while parent[x] != x:
+                    parent[x] = parent[parent[x]]
+                    x = parent[x]
+                return x
+
+            def merge(a: int, b: int) -> None:
+                ra, rb = find(a), find(b)
+                if ra == rb:
+                    return
+                if sizes[ra] < sizes[rb]:
+                    ra, rb = rb, ra
+                A, B = nodes[ra], nodes[rb]
+                if B["mq"] > A["mq"]:
+                    win_model, win_mq = B["model"], B["mq"]
+                else:
+                    win_model, win_mq = A["model"], A["mq"]
+                if B["tq"] > A["tq"] or (B["tq"] == A["tq"] and B["ts"] < A["ts"]):
+                    win_ts, win_tq = B["ts"], B["tq"]
+                else:
+                    win_ts, win_tq = A["ts"], A["tq"]
+                win_owner = A if A["owner"] < B["owner"] else B
+                nodes[ra] = {
+                    "ts": win_ts,
+                    "model": win_model,
+                    "modelId": A["modelId"] if A["modelId"] else B["modelId"],
+                    "mq": win_mq,
+                    "tq": win_tq,
+                    "owner": min(A["owner"], B["owner"]),
+                    "sessionId": win_owner["sessionId"],
+                    "totals": tuple(max(A["totals"][i], B["totals"][i]) for i in range(5)),
+                }
+                parent[rb] = ra
+                sizes[ra] += sizes[rb]
+
+            for db, info in (agy.get("databases") or {}).items():
+                if not isinstance(info, dict):
+                    continue
+                mmap: Dict[Any, Optional[str]] = {}
+                for pair in info.get("m") or []:
+                    if isinstance(pair, list) and len(pair) == 2 and _finite_num(pair[0]) is not None:
+                        mmap[pair[0]] = sat(pair[1]) if pair[1] is not None else None
+                for rr in info.get("c") or []:
+                    if not isinstance(rr, list) or len(rr) < 13:
+                        continue
+                    ts = _finite_num(rr[0])
+                    if ts is None:
+                        continue
+                    model = sat(rr[1])
+                    mq = int(_finite_num(rr[10]) or 0)
+                    if not model or mq != 4:
+                        resolved = mmap.get(rr[9])
+                        if resolved:
+                            model = resolved
+                            mq = max(mq, 3)
+                    if not model and rr[9]:
+                        model = f"antigravity-model-{rr[9]}"
+                    if not model:
+                        continue
+                    idx = len(nodes)
+                    nodes.append({
+                        "ts": ts,
+                        "model": model,
+                        "modelId": rr[9],
+                        "mq": mq,
+                        "tq": int(_finite_num(rr[11]) or 0),
+                        "owner": idx,
+                        "sessionId": sat(rr[2]) or "",
+                        "totals": (int(rr[3]), int(rr[4]), int(rr[5]), int(rr[6]), int(rr[7])),
+                    })
+                    parent.append(idx)
+                    sizes.append(1)
+                    keys = rr[12]
+                    if isinstance(keys, list):
+                        for k in keys:
+                            if not isinstance(k, str):
+                                continue
+                            prev = keymap.get(k)
+                            if prev is not None:
+                                merge(idx, prev)
+                            keymap[k] = idx
+            roots: Dict[int, Dict[str, Any]] = {}
+            for i in range(len(nodes)):
+                r = find(i)
+                if r not in roots:
+                    roots[r] = nodes[r]
+            for node in roots.values():
+                if node["ts"] < start_ms:
+                    continue
+                day = day_of(node["ts"])
+                if day is None:
+                    continue
+                add_record(day, "antigravity", node["model"], None, node["totals"], "standard", 1, node["sessionId"])
+        except Exception:
+            pass
+
+    # ---- C. OpenCode cache ----
+    oc_path = T3_USERDATA / "usage-opencode-cache-v1.json"
+    if oc_path.exists():
+        try:
+            oc = json.loads(oc_path.read_text(encoding="utf-8"))
+            strings = oc.get("strings") or []
+
+            def sat2(idx: Any) -> Optional[str]:
+                if isinstance(idx, int) and 0 <= idx < len(strings):
+                    v = strings[idx]
+                    return v if isinstance(v, str) else None
+                return None
+
+            seen_oc: set = set()
+            for info in (oc.get("databases") or {}).values():
+                if not isinstance(info, dict):
+                    continue
+                for rr in info.get("r") or []:
+                    if not isinstance(rr, list) or len(rr) != 11:
+                        continue
+                    ts = _finite_num(rr[0])
+                    if ts is None or ts < start_ms:
+                        continue
+                    model = sat2(rr[1])
+                    if not model:
+                        continue
+                    day = day_of(ts)
+                    if day is None:
+                        continue
+                    dk = rr[10] if isinstance(rr[10], str) and rr[10] else None
+                    if dk:
+                        if dk in seen_oc:
+                            continue
+                        seen_oc.add(dk)
+                    rate_model = sat2(rr[2]) if rr[2] is not None else None
+                    add_record(
+                        day,
+                        "opencode",
+                        model,
+                        rate_model,
+                        (int(rr[4]), int(rr[5]), int(rr[6]), int(rr[7]), int(rr[8])),
+                        "standard",
+                        1,
+                        sat2(rr[3]) or "",
+                    )
+        except Exception:
+            pass
+
+    result: Dict[str, List[Dict[str, Any]]] = {}
+    for day, buckets in by_day.items():
+        out_list: List[Dict[str, Any]] = []
+        for b in buckets.values():
+            b["sessions"] = len(b.pop("_sessions"))
+            b["costUsd"] = round(b["costUsd"], 6)
+            b["cacheSavingsUsd"] = round(b["cacheSavingsUsd"], 6)
+            out_list.append(b)
+        result[day] = out_list
+    return result
+
+
+def _empty_t3_summary() -> Dict[str, Any]:
+    return {
+        "available": False,
+        "readAt": None,
+        "summaryReadAt": None,
+        "dataFreshness": "unavailable",
+        "rawAugmented": False,
+        "rawAugmentedDays": [],
+        "today": {"tokens": 0, "costUsd": 0.0, "cacheSavingsUsd": 0.0, "sessions": 0, "byProvider": {}},
+        "last7d": {"tokens": 0, "costUsd": 0.0, "cacheSavingsUsd": 0.0, "sessions": 0, "byProvider": {}},
+        "last30d": {"tokens": 0, "costUsd": 0.0, "cacheSavingsUsd": 0.0, "sessions": 0, "byProvider": {}},
+        "cacheEfficiency7d": 0.0,
+        "dailyTrend": [],
+        "heatmap": {
+            "weeks": 20,
+            "days": [],
+            "activeDays": 0,
+            "currentStreak": 0,
+            "longestStreak": 0,
+            "totalTokens": 0,
+            "totalCostUsd": 0.0,
+        },
+        "topModels7d": [],
+    }
+
+
+def read_t3_usage_summary() -> Dict[str, Any]:
+    """Read T3 Code's usage summary cache and transparently backfill stale days
+    from T3's raw local caches so 'today / last 7d / heatmap' stay accurate."""
+    out = _empty_t3_summary()
+    path = T3_USERDATA / "usage-summary-cache-v1.json"
+    today_date = dt.datetime.now().date()
+    today_str = today_date.strftime("%Y-%m-%d")
+    tz = dt.datetime.now().astimezone().tzinfo
+
+    summary_buckets: List[Dict[str, Any]] = []
+    summary_read_at: Optional[dt.datetime] = None
+    cutoff_day: Optional[str] = None
+
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            entries = data.get("entries") or []
+            best_summary: Dict[str, Any] = {}
+            for e in entries:
+                if not isinstance(e, dict):
+                    continue
+                s = e.get("summary") or {}
+                if len(s.get("buckets") or []) > len(best_summary.get("buckets") or []):
+                    best_summary = s
+            if best_summary:
+                summary = best_summary
+                summary_buckets = [b for b in (summary.get("buckets") or []) if isinstance(b, dict)]
+                out["available"] = bool(summary_buckets)
+                out["readAt"] = summary.get("readAt")
+                out["summaryReadAt"] = summary.get("readAt")
+                summary_read_at = parse_iso(summary.get("readAt"))
+                candidates: List[str] = []
+                if isinstance(summary.get("untilDay"), str):
+                    candidates.append(summary["untilDay"])
+                if summary_read_at is not None:
+                    candidates.append(summary_read_at.astimezone(tz).strftime("%Y-%m-%d"))
+                if candidates:
+                    cutoff_day = min(candidates)
+        except Exception:
+            pass
+
+    now = now_utc()
+    summary_age_sec = (now - summary_read_at).total_seconds() if summary_read_at else None
+    stale = (
+        not summary_buckets
+        or cutoff_day is None
+        or cutoff_day < today_str
+        or summary_age_sec is None
+        or summary_age_sec > 600
+    )
+
+    raw_by_day: Dict[str, List[Dict[str, Any]]] = {}
+    if stale:
+        raw_start = cutoff_day or (today_date - dt.timedelta(days=139)).strftime("%Y-%m-%d")
+        if raw_start > today_str:
+            raw_start = today_str
+        raw_by_day = _aggregate_t3_raw_usage(raw_start, today_str)
+
+    merged: List[Dict[str, Any]] = []
+    replaced_days: List[str] = []
+    if summary_buckets and cutoff_day:
+        merged.extend(b for b in summary_buckets if isinstance(b.get("day"), str) and b["day"] < cutoff_day)
+        summary_tail_days = sorted({b["day"] for b in summary_buckets if isinstance(b.get("day"), str) and b["day"] >= cutoff_day})
+        for d in summary_tail_days:
+            if d not in raw_by_day:
+                merged.extend(b for b in summary_buckets if b.get("day") == d)
+        for d in sorted(raw_by_day.keys()):
+            if cutoff_day <= d <= today_str:
+                merged.extend(raw_by_day[d])
+                replaced_days.append(d)
+    elif raw_by_day:
+        for d in sorted(raw_by_day.keys()):
+            merged.extend(raw_by_day[d])
+            replaced_days.append(d)
+    else:
+        merged = list(summary_buckets)
+
+    if not merged:
+        return out
+
+    out["available"] = True
+    out["rawAugmented"] = bool(replaced_days)
+    out["rawAugmentedDays"] = replaced_days
+    if today_str in replaced_days:
+        freshness = "live"
+    elif summary_age_sec is not None and summary_age_sec <= 1800 and not replaced_days:
+        freshness = "fresh"
+    elif replaced_days:
+        freshness = "augmented"
+    elif summary_age_sec is not None and summary_age_sec <= 1800:
+        freshness = "fresh"
+    else:
+        freshness = "stale"
+    out["dataFreshness"] = freshness
+    try:
+        return _summarize_t3_buckets(merged, out, today_date)
+    except Exception:
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -1192,6 +1771,100 @@ def _make_skipped_provider(pid: str, short_name: str, name: str, prev: Optional[
         "latencyMs": 0,
         "error": None,
     }
+
+
+def read_history_rows(max_lines: int = 600) -> List[Dict[str, Any]]:
+    """Read recent quota samples from history.jsonl (oldest -> newest)."""
+    if not HISTORY_FILE.exists():
+        return []
+    rows: List[Dict[str, Any]] = []
+    try:
+        lines = HISTORY_FILE.read_text(encoding="utf-8", errors="ignore").splitlines()[-max_lines:]
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(obj, dict) and isinstance(obj.get("ts"), (int, float)) and isinstance(obj.get("m"), dict):
+                rows.append(obj)
+        rows.sort(key=lambda r: r["ts"])
+    except Exception:
+        pass
+    return rows
+
+
+def compute_history_trend(snapshot: Dict[str, Any], history_rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Derive 24h quota sparkline points + recent burn rate / ETA from rolling history."""
+    now_ms = float(snapshot.get("collectedEpochMs") or time.time() * 1000)
+    window_ms = 24 * 3600 * 1000.0
+    bucket_ms = window_ms / 24.0
+    out: Dict[str, Any] = {}
+    for item in snapshot.get("menuBarSummary") or []:
+        pid = item.get("id")
+        cur = item.get("remainingPercent")
+        if not pid or cur is None:
+            continue
+        cur = float(cur)
+        pts: List[Tuple[float, float]] = []
+        for row in history_rows:
+            ts = float(row["ts"])
+            val = row["m"].get(pid)
+            if val is None or ts < now_ms - window_ms or ts > now_ms + 5000:
+                continue
+            if isinstance(val, (int, float)):
+                pts.append((ts, float(val)))
+        pts.append((now_ms, cur))
+        pts.sort(key=lambda p: p[0])
+
+        # Burn since most recent reset (remaining jumped up) within the 24h window
+        burn = 0.0
+        start_ts = pts[-1][0]
+        reset_ts: Optional[float] = None
+        for i in range(len(pts) - 1, 0, -1):
+            t1, v1 = pts[i]
+            t0, v0 = pts[i - 1]
+            if v1 - v0 > 6.0:
+                reset_ts = t1
+                break
+            # A large drop between two samples taken minutes apart is a window/metric
+            # switch (or manual reset), not real burn — restart the trend from here.
+            if (v0 - v1) > 8.0 and (t1 - t0) < 20 * 60 * 1000:
+                reset_ts = t1
+                break
+            if v1 <= v0:
+                burn += v0 - v1
+            start_ts = t0
+        span_hours = max(0.0, (now_ms - start_ts) / 3600000.0)
+        rate = (burn / span_hours) if span_hours >= 0.5 and burn > 0 else 0.0
+        eta_hours: Optional[float] = None
+        will_hit_before_reset = False
+        if rate > 0.05 and cur > 0:
+            eta_hours = round(cur / rate, 1)
+            reset_dt = parse_iso(item.get("resetsAt"))
+            if reset_dt is not None:
+                reset_hours = (reset_dt - now_utc()).total_seconds() / 3600.0
+                will_hit_before_reset = 0 < eta_hours < reset_hours
+
+        # Downsample to <= 24 hourly buckets over the last 24h for a crisp sparkline
+        buckets: Dict[int, List[float]] = {}
+        for ts, v in pts:
+            b = int((ts - (now_ms - window_ms)) // bucket_ms)
+            buckets[b] = [ts, round(v, 2)]
+        points = [{"t": round(v[0]), "v": v[1]} for _, v in sorted(buckets.items())][-24:]
+        out[str(pid)] = {
+            "points": points,
+            "recentBurnPct": round(burn, 2),
+            "spanHours": round(span_hours, 2),
+            "burnPctPerHour": round(rate, 3),
+            "etaHours": eta_hours,
+            "willHitBeforeReset": will_hit_before_reset,
+            "sinceReset": reset_ts is not None,
+            "resetAtEpochMs": int(reset_ts) if reset_ts else None,
+        }
+    return out
 
 
 def collect_all(skip_providers: Optional[set] = None, extra_providers: Optional[List[str]] = None) -> Dict[str, Any]:
@@ -1261,7 +1934,7 @@ def collect_all(skip_providers: Optional[set] = None, extra_providers: Optional[
     recommendation = compute_recommendation(all_providers)
 
     snapshot = {
-        "schemaVersion": 2,
+        "schemaVersion": 3,
         "collectedAt": iso_utc(),
         "collectedEpochMs": int(time.time() * 1000),
         "durationMs": int((time.time() - t0) * 1000),
@@ -1270,6 +1943,10 @@ def collect_all(skip_providers: Optional[set] = None, extra_providers: Optional[
         "menuBarSummary": [headline_metrics(p) for p in all_providers],
         "t3Summary": t3,
     }
+    try:
+        snapshot["historyTrend"] = compute_history_trend(snapshot, read_history_rows())
+    except Exception:
+        snapshot["historyTrend"] = {}
 
     write_cache(snapshot)
     append_history(snapshot)

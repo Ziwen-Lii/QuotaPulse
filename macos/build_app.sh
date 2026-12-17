@@ -9,7 +9,7 @@ CONTENTS="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
 RES_DIR="$CONTENTS/Resources"
 
-echo "[QuotaPulse 3.0] Building pure native SwiftUI + AppKit AI Command Center..."
+echo "[QuotaPulse 3.1] Building pure native SwiftUI + AppKit AI Command Center..."
 rm -rf "$APP_BUNDLE"
 mkdir -p "$MACOS_DIR" "$RES_DIR/collector"
 
@@ -43,9 +43,9 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>3.0.0</string>
+    <string>3.1.0</string>
     <key>CFBundleVersion</key>
-    <string>4</string>
+    <string>5</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
@@ -76,5 +76,5 @@ swiftc \
 
 codesign --force --deep --sign - --identifier local.t3.quotapulse "$APP_BUNDLE" >/dev/null 2>&1 || true
 
-echo "[QuotaPulse 3.0] Built successfully: $APP_BUNDLE"
+echo "[QuotaPulse 3.1] Built successfully: $APP_BUNDLE"
 ls -lh "$MACOS_DIR/$APP_NAME"

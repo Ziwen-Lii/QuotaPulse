@@ -75,7 +75,7 @@ function compactSnapshot(snap) {
 }
 
 function formatTextSummary(snap) {
-  const lines = [`QuotaPulse 3.0 快照 (${snap.collectedAt})`];
+  const lines = [`QuotaPulse 3.1 快照 (${snap.collectedAt})`];
   if (snap.recommendation?.headline) {
     const c = snap.recommendation.caution ? ` | ⚠ ${snap.recommendation.caution}` : "";
     lines.push(`★ ${snap.recommendation.headline}${c}`);
@@ -188,7 +188,7 @@ rl.on("line", async (line) => {
       id,
       result: {
         protocolVersion: "2024-11-05",
-        serverInfo: { name: "quotapulse", version: "1.0.0" },
+        serverInfo: { name: "quotapulse", version: "1.1.0" },
         capabilities: { tools: {} },
       },
     });

@@ -16,6 +16,9 @@ struct AnalyticsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: wide ? 14 : 10) {
             if let s = summary, s.available {
+                // 0. Live Freshness Banner (when T3's summary cache lags behind raw logs)
+                freshnessBanner(s)
+
                 // 1. KPI Summary Strip
                 kpiGrid(summary: s)
 
@@ -65,6 +68,53 @@ struct AnalyticsView: View {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .strokeBorder(tokens.hairline, lineWidth: 0.5)
             )
+    }
+
+    // MARK: - Freshness Banner
+
+    @ViewBuilder
+    private func freshnessBanner(_ s: T3Summary) -> some View {
+        let liveCol = tokens.providerColor("opencode", remaining: nil)
+        if s.rawAugmented == true {
+            let days = s.rawAugmentedDays?.count ?? 0
+            HStack(spacing: 6) {
+                Image(systemName: "bolt.fill")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundColor(liveCol)
+                Text(days > 0 ? "汇总缓存滞后 · 近 \(days) 天已用本机原始日志实时补齐" : "已用本机原始日志实时补齐用量")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundColor(tokens.secondaryText)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                Spacer(minLength: 2)
+                if s.dataFreshness == "live" {
+                    Text("LIVE")
+                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                        .foregroundColor(liveCol)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(Capsule().fill(liveCol.opacity(0.16)))
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6.5)
+            .background(cardSurface)
+        } else if s.dataFreshness == "stale" {
+            HStack(spacing: 6) {
+                Image(systemName: "clock.badge.exclamationmark")
+                    .font(.system(size: 10))
+                    .foregroundColor(.orange)
+                Text("用量汇总数据较旧，未找到可补齐的本机原始缓存")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundColor(.orange)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6.5)
+            .background(cardSurface)
+        }
     }
 
     // MARK: - KPI Grid
@@ -145,6 +195,8 @@ struct AnalyticsView: View {
         let agyCol = tokens.providerColor("antigravity", remaining: nil)
         let cdxCol = tokens.providerColor("codex", remaining: nil)
         let ocCol = tokens.providerColor("opencode", remaining: nil)
+        let otherCol = tokens.secondaryText.opacity(0.55)
+        let hasOther = trend.contains { max(0, $0.costUsd - $0.antigravity - $0.codex - $0.opencode) > 0.05 }
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
@@ -163,6 +215,9 @@ struct AnalyticsView: View {
                         legendDot("AGY", color: agyCol)
                         legendDot("Codex", color: cdxCol)
                         legendDot("OC", color: ocCol)
+                        if hasOther {
+                            legendDot("其他", color: otherCol)
+                        }
                     }
                 }
             }
@@ -174,10 +229,12 @@ struct AnalyticsView: View {
                     let totalFrac = max(0.0, min(1.0, item.costUsd / maxCost))
                     let barH: CGFloat = wide ? 86 : 68
                     let hTotal = max(item.costUsd > 0 ? 4 : 2, barH * totalFrac)
-                    let sumSplit = max(0.0001, item.antigravity + item.codex + item.opencode)
+                    let otherCost = max(0, item.costUsd - item.antigravity - item.codex - item.opencode)
+                    let sumSplit = max(0.0001, item.antigravity + item.codex + item.opencode + otherCost)
                     let hAgy = item.costUsd > 0 ? hTotal * (item.antigravity / sumSplit) : 0
                     let hCdx = item.costUsd > 0 ? hTotal * (item.codex / sumSplit) : 0
-                    let hOc = item.costUsd > 0 ? max(0, hTotal - hAgy - hCdx) : 0
+                    let hOc = item.costUsd > 0 ? hTotal * (item.opencode / sumSplit) : 0
+                    let hOther = item.costUsd > 0 ? max(0, hTotal - hAgy - hCdx - hOc) : 0
 
                     VStack(spacing: 4) {
                         Text(item.costUsd >= 1 ? QPFormat.usd(item.costUsd) : "")
@@ -192,6 +249,7 @@ struct AnalyticsView: View {
 
                             if item.costUsd > 0 {
                                 VStack(spacing: 0.5) {
+                                    if hOther > 0.5 { Rectangle().fill(otherCol).frame(height: hOther) }
                                     if hOc > 0.5 { Rectangle().fill(ocCol).frame(height: hOc) }
                                     if hCdx > 0.5 { Rectangle().fill(cdxCol).frame(height: hCdx) }
                                     if hAgy > 0.5 { Rectangle().fill(agyCol).frame(height: hAgy) }

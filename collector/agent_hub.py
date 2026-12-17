@@ -32,9 +32,31 @@ HOME = Path.home()
 CACHE_DIR = HOME / ".cache" / "quotapulse"
 AGENTS_CACHE_FILE = CACHE_DIR / "agents.json"
 
+def _node_bin_dirs() -> List[str]:
+    """Discover Node version-manager bin directories without hard-coding a version."""
+    dirs: List[str] = []
+    nvm_root = HOME / ".nvm" / "versions" / "node"
+    if nvm_root.exists():
+        try:
+            for vdir in sorted(nvm_root.iterdir(), reverse=True):
+                b = vdir / "bin"
+                if b.is_dir():
+                    dirs.append(str(b))
+        except Exception:
+            pass
+    for candidate in (
+        HOME / "Library" / "pnpm",
+        HOME / ".volta" / "bin",
+        HOME / ".bun" / "bin",
+    ):
+        if candidate.is_dir():
+            dirs.append(str(candidate))
+    return dirs
+
+
 DEFAULT_PATH_DIRS = [
     str(HOME / ".local" / "bin"),
-    str(HOME / ".nvm" / "versions" / "node" / "v22.22.2" / "bin"),
+    *_node_bin_dirs(),
     "/opt/homebrew/bin",
     "/usr/local/bin",
     "/usr/bin",
@@ -464,7 +486,7 @@ def scan_all(ping_remote: bool = False) -> Dict[str, Any]:
 
     # 4. OpenCode / OpenChamber
     oc_cfg = HOME / ".config" / "opencode" / "opencode.json"
-    oc_bin = find_bin("opencode", [str(HOME / ".nvm" / "versions" / "node" / "v22.22.2" / "bin" / "opencode")])
+    oc_bin = find_bin("opencode")
     oc_providers: List[str] = []
     oc_endpoint: Optional[str] = None
     oc_mcps = 0

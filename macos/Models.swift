@@ -14,6 +14,23 @@ struct QuotaSnapshot: Codable {
     let providers: [ProviderQuota]
     let menuBarSummary: [MenuBarSummaryItem]
     let t3Summary: T3Summary?
+    let historyTrend: [String: HistoryTrend]?
+}
+
+struct HistoryTrend: Codable {
+    let points: [HistoryPoint]
+    let recentBurnPct: Double?
+    let spanHours: Double?
+    let burnPctPerHour: Double?
+    let etaHours: Double?
+    let willHitBeforeReset: Bool?
+    let sinceReset: Bool?
+    let resetAtEpochMs: Double?
+}
+
+struct HistoryPoint: Codable {
+    let t: Double
+    let v: Double
 }
 
 struct QuotaRecommendation: Codable {
@@ -115,6 +132,10 @@ struct UsageBucketTotals: Codable {
 struct T3Summary: Codable {
     let available: Bool
     let readAt: String?
+    let summaryReadAt: String?
+    let dataFreshness: String?
+    let rawAugmented: Bool?
+    let rawAugmentedDays: [String]?
     let today: UsageBucketTotals
     let last7d: UsageBucketTotals
     let last30d: UsageBucketTotals?
@@ -132,6 +153,7 @@ struct DailyTrendItem: Codable, Identifiable, Equatable {
     let antigravity: Double
     let codex: Double
     let opencode: Double
+    let other: Double?
 }
 
 struct TopModel7d: Codable, Identifiable {
@@ -243,6 +265,8 @@ struct ExtraProviderSpec: Identifiable {
         ExtraProviderSpec(id: "minimax", shortName: "MMX", name: "MiniMax", subtitle: "MiniMax Token 计划"),
         ExtraProviderSpec(id: "openrouter", shortName: "OR", name: "OpenRouter", subtitle: "OpenRouter 信用额度"),
         ExtraProviderSpec(id: "grok", shortName: "GRK", name: "Grok / xAI", subtitle: "xAI 订阅额度"),
+        ExtraProviderSpec(id: "mimo", shortName: "MIM", name: "Xiaomi MiMo", subtitle: "MiMo Token 套餐"),
+        ExtraProviderSpec(id: "zai", shortName: "ZAI", name: "智谱 Z.AI", subtitle: "GLM Coding Plan 额度"),
     ]
 }
 
@@ -756,6 +780,17 @@ enum QPFormat {
         guard let target = parseISO(iso) else { return nil }
         return target.timeIntervalSince(now) / 3600.0
     }
+
+    /// Masks an email address for screenshots/previews (never used for the live user view).
+    static func maskEmail(_ raw: String) -> String {
+        guard let at = raw.firstIndex(of: "@") else {
+            return raw.count > 4 ? String(raw.prefix(2)) + "••••" : "••••••"
+        }
+        let name = raw[..<at]
+        let domain = raw[at...]
+        let prefix = name.prefix(2)
+        return "\(prefix)••••\(domain)"
+    }
 }
 
 // ============================================================================
@@ -763,6 +798,10 @@ enum QPFormat {
 // ============================================================================
 
 final class QuotaStore: ObservableObject {
+    /// Set while running headless `--render-preview` snapshots so visual QA never
+    /// mutates the user's persisted preferences or triggers app side effects.
+    static var isPreviewing: Bool = false
+
     private let defaults = UserDefaults.standard
 
     @Published var snapshot: QuotaSnapshot?
@@ -790,57 +829,108 @@ final class QuotaStore: ObservableObject {
     @Published var lastCopyNotice: Bool = false
     @Published var toastMessage: String? = nil
 
-    // User preferences
+    // User preferences (never persisted while rendering headless previews)
     @Published var style: AppAppearanceStyle {
-        didSet { defaults.set(style.rawValue, forKey: "qp2.style"); onAppearanceChanged?() }
+        didSet {
+            guard !QuotaStore.isPreviewing else { return }
+            defaults.set(style.rawValue, forKey: "qp2.style")
+            onAppearanceChanged?()
+        }
     }
     @Published var heatmapPalette: HeatmapPalette {
-        didSet { defaults.set(heatmapPalette.rawValue, forKey: "qp2.hmPalette") }
+        didSet {
+            guard !QuotaStore.isPreviewing else { return }
+            defaults.set(heatmapPalette.rawValue, forKey: "qp2.hmPalette")
+        }
     }
     @Published var heatmapFilter: HeatmapFilter {
-        didSet { defaults.set(heatmapFilter.rawValue, forKey: "qp2.hmFilter") }
+        didSet {
+            guard !QuotaStore.isPreviewing else { return }
+            defaults.set(heatmapFilter.rawValue, forKey: "qp2.hmFilter")
+        }
     }
     @Published var heatmapMetric: HeatmapMetric {
-        didSet { defaults.set(heatmapMetric.rawValue, forKey: "qp2.hmMetric") }
+        didSet {
+            guard !QuotaStore.isPreviewing else { return }
+            defaults.set(heatmapMetric.rawValue, forKey: "qp2.hmMetric")
+        }
     }
     @Published var showRemaining: Bool {
-        didSet { defaults.set(showRemaining, forKey: "qp2.showRemaining"); onMenuBarChanged?() }
+        didSet {
+            guard !QuotaStore.isPreviewing else { return }
+            defaults.set(showRemaining, forKey: "qp2.showRemaining")
+            onMenuBarChanged?()
+        }
     }
     @Published var menuBarFormat: MenuBarFormat {
-        didSet { defaults.set(menuBarFormat.rawValue, forKey: "qp2.menuBarFormat"); onMenuBarChanged?() }
+        didSet {
+            guard !QuotaStore.isPreviewing else { return }
+            defaults.set(menuBarFormat.rawValue, forKey: "qp2.menuBarFormat")
+            onMenuBarChanged?()
+        }
     }
     @Published var widgetVisible: Bool {
-        didSet { defaults.set(widgetVisible, forKey: "qp2.widgetVisible"); onWidgetChanged?() }
+        didSet {
+            guard !QuotaStore.isPreviewing else { return }
+            defaults.set(widgetVisible, forKey: "qp2.widgetVisible")
+            onWidgetChanged?()
+        }
     }
     @Published var widgetLayout: WidgetLayoutMode {
-        didSet { defaults.set(widgetLayout.rawValue, forKey: "qp2.widgetLayout"); onWidgetChanged?() }
+        didSet {
+            guard !QuotaStore.isPreviewing else { return }
+            defaults.set(widgetLayout.rawValue, forKey: "qp2.widgetLayout")
+            onWidgetChanged?()
+        }
     }
     @Published var widgetAlwaysOnTop: Bool {
-        didSet { defaults.set(widgetAlwaysOnTop, forKey: "qp2.alwaysOnTop"); onWidgetChanged?() }
+        didSet {
+            guard !QuotaStore.isPreviewing else { return }
+            defaults.set(widgetAlwaysOnTop, forKey: "qp2.alwaysOnTop")
+            onWidgetChanged?()
+        }
     }
     @Published var widgetOpacity: Double {
-        didSet { defaults.set(widgetOpacity, forKey: "qp2.widgetOpacity") }
+        didSet {
+            guard !QuotaStore.isPreviewing else { return }
+            defaults.set(widgetOpacity, forKey: "qp2.widgetOpacity")
+        }
     }
     @Published var showHeatmapInPopover: Bool {
-        didSet { defaults.set(showHeatmapInPopover, forKey: "qp2.showHeatmapInPopover") }
+        didSet {
+            guard !QuotaStore.isPreviewing else { return }
+            defaults.set(showHeatmapInPopover, forKey: "qp2.showHeatmapInPopover")
+        }
     }
     @Published var refreshIntervalSec: Int {
-        didSet { defaults.set(refreshIntervalSec, forKey: "qp2.refreshSec"); onScheduleChanged?() }
+        didSet {
+            guard !QuotaStore.isPreviewing else { return }
+            defaults.set(refreshIntervalSec, forKey: "qp2.refreshSec")
+            onScheduleChanged?()
+        }
     }
     @Published var lowQuotaAlertsEnabled: Bool {
-        didSet { defaults.set(lowQuotaAlertsEnabled, forKey: "qp2.lowQuotaAlerts") }
+        didSet {
+            guard !QuotaStore.isPreviewing else { return }
+            defaults.set(lowQuotaAlertsEnabled, forKey: "qp2.lowQuotaAlerts")
+        }
     }
     @Published var launchAtLogin: Bool {
-        didSet { onLaunchAtLoginChanged?(launchAtLogin) }
+        didSet {
+            guard !QuotaStore.isPreviewing else { return }
+            onLaunchAtLoginChanged?(launchAtLogin)
+        }
     }
     @Published var hiddenProviders: Set<String> {
         didSet {
+            guard !QuotaStore.isPreviewing else { return }
             defaults.set(Array(hiddenProviders), forKey: "qp2.hiddenProviders")
             onMenuBarChanged?()
         }
     }
     @Published var enabledExtraProviders: Set<String> {
         didSet {
+            guard !QuotaStore.isPreviewing else { return }
             defaults.set(Array(enabledExtraProviders), forKey: "qp3.extraProviders")
             onRequestRefresh?()
         }

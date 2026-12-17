@@ -1,4 +1,80 @@
+import AppKit
 import SwiftUI
+
+// ============================================================================
+// Native NSMenu-backed Picker Button (crisp checkmarks, reliable in popovers,
+// and renders properly inside headless ImageRenderer snapshots — unlike
+// SwiftUI's `Menu` which degrades to a placeholder glyph when offscreen)
+// ============================================================================
+
+final class QPMenuAnchorBox {
+    weak var view: NSView?
+}
+
+struct QPMenuAnchorView: NSViewRepresentable {
+    let box: QPMenuAnchorBox
+
+    func makeNSView(context: Context) -> NSView {
+        let v = NSView(frame: .zero)
+        box.view = v
+        return v
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        box.view = nsView
+    }
+}
+
+final class QPMenuTarget: NSObject {
+    var handlers: [() -> Void] = []
+
+    @objc func fire(_ sender: NSMenuItem) {
+        let idx = sender.tag
+        if idx >= 0 && idx < handlers.count {
+            handlers[idx]()
+        }
+    }
+}
+
+struct NativeMenuButton<Label: View>: View {
+    let items: [(title: String, checked: Bool, action: () -> Void)]
+    @ViewBuilder let label: () -> Label
+
+    @State private var anchor = QPMenuAnchorBox()
+    @State private var target = QPMenuTarget()
+
+    var body: some View {
+        Button(action: showMenu) {
+            label()
+        }
+        .buttonStyle(.plain)
+        .background(
+            QPMenuAnchorView(box: anchor)
+                .frame(width: 1, height: 1)
+                .allowsHitTesting(false)
+        )
+    }
+
+    private func showMenu() {
+        guard let view = anchor.view else { return }
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        target.handlers = items.map { $0.action }
+        for (idx, item) in items.enumerated() {
+            let mi = NSMenuItem(title: item.title, action: #selector(QPMenuTarget.fire(_:)), keyEquivalent: "")
+            mi.target = target
+            mi.tag = idx
+            mi.state = item.checked ? .on : .off
+            mi.isEnabled = true
+            menu.addItem(mi)
+        }
+        if let ev = NSApp.currentEvent, ev.type == .leftMouseUp || ev.type == .leftMouseDown {
+            NSMenu.popUpContextMenu(menu, with: ev, for: view)
+        } else {
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: view.isFlipped ? view.bounds.height + 4 : -4), in: view)
+        }
+    }
+}
 
 // ============================================================================
 // Multi-Agent Config, Profile Switcher, MCP & Skills Hub (Surpassing CC-Switch)
@@ -178,18 +254,20 @@ struct AgentHubView: View {
                     }
                 }
                 Spacer()
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 11))
-                        .foregroundColor(tokens.tertiaryText)
-                    TextField("筛选 MCP 或 Skill...", text: $searchText)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 11.5))
-                        .frame(width: 160)
+                if !QuotaStore.isPreviewing {
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 11))
+                            .foregroundColor(tokens.tertiaryText)
+                        TextField("筛选 MCP 或 Skill...", text: $searchText)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 11.5))
+                            .frame(width: 160)
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(tokens.pillFill))
                 }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(tokens.pillFill))
             }
 
             if let hub = hub {
@@ -337,13 +415,9 @@ struct AgentHubView: View {
                                 .font(.system(size: 10.5))
                                 .foregroundColor(tokens.secondaryText)
                             Spacer()
-                            Menu {
-                                ForEach(ag.modelChoices, id: \.self) { mdl in
-                                    Button(mdl + (ag.activeModel == mdl ? " ✓" : "")) {
-                                        store.onSetCodexModel?(mdl)
-                                    }
-                                }
-                            } label: {
+                            NativeMenuButton(items: ag.modelChoices.map { mdl in
+                                (title: mdl, checked: ag.activeModel == mdl, action: { store.onSetCodexModel?(mdl) })
+                            }) {
                                 HStack(spacing: 4) {
                                     Text(ag.activeModel ?? "选择模型")
                                         .font(.system(size: 10.5, weight: .medium, design: .monospaced))
@@ -355,8 +429,6 @@ struct AgentHubView: View {
                                 .padding(.vertical, 4)
                                 .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(tokens.pillFill))
                             }
-                            .menuStyle(.borderlessButton)
-                            .fixedSize()
                         }
                     }
 
@@ -367,14 +439,10 @@ struct AgentHubView: View {
                                 .font(.system(size: 10.5))
                                 .foregroundColor(tokens.secondaryText)
                             Spacer()
-                            Menu {
-                                ForEach(ag.profiles) { prof in
-                                    let hostSub = prof.host.map { " (\($0.replacingOccurrences(of: "https://", with: "").replacingOccurrences(of: "http://", with: "")))" } ?? ""
-                                    Button("\(prof.name)\(hostSub)" + (prof.isCurrent ? " ✓" : "")) {
-                                        store.onApplyClaudeProfile?(prof.id)
-                                    }
-                                }
-                            } label: {
+                            NativeMenuButton(items: ag.profiles.map { prof in
+                                let hostSub = prof.host.map { " (\($0.replacingOccurrences(of: "https://", with: "").replacingOccurrences(of: "http://", with: "")))" } ?? ""
+                                return (title: "\(prof.name)\(hostSub)", checked: prof.isCurrent, action: { store.onApplyClaudeProfile?(prof.id) })
+                            }) {
                                 HStack(spacing: 4) {
                                     Text(ag.providerLabel ?? "切换配置档")
                                         .font(.system(size: 10.5, weight: .medium))
@@ -387,8 +455,6 @@ struct AgentHubView: View {
                                 .padding(.vertical, 4)
                                 .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(tokens.pillFill))
                             }
-                            .menuStyle(.borderlessButton)
-                            .fixedSize()
                         }
                     }
 
@@ -438,13 +504,26 @@ struct AgentHubView: View {
 
     // MARK: - Unified MCP List
 
+    @ViewBuilder
+    private func listContainer<Content: View>(maxHeight: CGFloat, @ViewBuilder content: () -> Content) -> some View {
+        if QuotaStore.isPreviewing {
+            // Headless ImageRenderer does not rasterize ScrollView contents reliably
+            content()
+                .background(cardSurface)
+        } else {
+            ScrollView { content() }
+                .frame(maxHeight: maxHeight)
+                .background(cardSurface)
+        }
+    }
+
     private func mcpListView(_ items: [UnifiedMCPServer], maxHeight: CGFloat) -> some View {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let filtered = q.isEmpty ? items : items.filter {
             $0.name.lowercased().contains(q) || $0.target.lowercased().contains(q) || $0.agents.joined(separator: " ").lowercased().contains(q)
         }
 
-        return ScrollView {
+        return listContainer(maxHeight: maxHeight) {
             VStack(spacing: 0) {
                 ForEach(Array(filtered.enumerated()), id: \.element.id) { idx, mcp in
                     if idx > 0 {
@@ -482,7 +561,7 @@ struct AgentHubView: View {
                             ForEach(mcp.agents, id: \.self) { ag in
                                 miniPill(ag)
                             }
-                            if mcp.opencodeToggleable {
+                            if mcp.opencodeToggleable && !QuotaStore.isPreviewing {
                                 Toggle("", isOn: Binding(
                                     get: { mcp.opencodeEnabled },
                                     set: { store.onToggleOpenCodeMCP?(mcp.name, $0) }
@@ -499,8 +578,6 @@ struct AgentHubView: View {
                 }
             }
         }
-        .frame(maxHeight: maxHeight)
-        .background(cardSurface)
     }
 
     // MARK: - Unified Skills List
@@ -510,9 +587,10 @@ struct AgentHubView: View {
         let filtered = q.isEmpty ? skills : skills.filter {
             $0.name.lowercased().contains(q) || $0.description.lowercased().contains(q) || $0.source.lowercased().contains(q)
         }
+        let cap = QuotaStore.isPreviewing ? 16 : 60
 
         return VStack(spacing: 6) {
-            if !wide {
+            if !wide && !QuotaStore.isPreviewing {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 10))
@@ -526,9 +604,9 @@ struct AgentHubView: View {
                 .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(tokens.pillFill))
             }
 
-            ScrollView {
+            listContainer(maxHeight: maxHeight) {
                 VStack(spacing: 0) {
-                    ForEach(Array(filtered.prefix(60).enumerated()), id: \.element.id) { idx, sk in
+                    ForEach(Array(filtered.prefix(cap).enumerated()), id: \.element.id) { idx, sk in
                         if idx > 0 {
                             Rectangle().fill(tokens.hairline).frame(height: 0.5).padding(.leading, 12)
                         }
@@ -564,8 +642,6 @@ struct AgentHubView: View {
                     }
                 }
             }
-            .frame(maxHeight: maxHeight)
-            .background(cardSurface)
         }
     }
 

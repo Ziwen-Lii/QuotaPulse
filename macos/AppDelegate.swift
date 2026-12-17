@@ -660,6 +660,7 @@ final class QuotaPulseAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
         menu.addItem(.separator())
 
         addItem(menu, title: "打开 AI 指挥中心窗口", action: #selector(ctxOpenCommandCenter), key: "o")
+        addItem(menu, title: "打开偏好设置…", action: #selector(ctxOpenSettings), key: ",")
         addItem(menu, title: store.isRefreshing ? "正在刷新..." : "立即刷新", action: #selector(ctxRefresh), key: "r")
         addItem(menu, title: "复制当前额度摘要", action: #selector(ctxCopySummary), key: "c")
         addItem(menu, title: store.widgetVisible ? "隐藏桌面小组件" : "显示桌面小组件", action: #selector(ctxToggleWidget), key: "d")
@@ -745,6 +746,18 @@ final class QuotaPulseAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
     }
 
     @objc private func ctxOpenCommandCenter() { openCommandCenter(section: .quota) }
+    @objc private func ctxOpenSettings() {
+        guard let btn = statusItem?.button, let pop = popover else { return }
+        store.showSettings = true
+        if !pop.isShown {
+            store.nowTick = Date()
+            store.isPopoverOpen = true
+            updateTickTimerState()
+            NSApp.activate(ignoringOtherApps: true)
+            pop.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
+            triggerRefreshIfStale(maxAgeSec: 45, userInitiated: true)
+        }
+    }
     @objc private func ctxRefresh() { triggerLiveRefresh(userInitiated: true) }
     @objc private func ctxCopySummary() { copyQuotaSummaryToClipboard() }
     @objc private func ctxToggleWidget() { store.widgetVisible.toggle() }
@@ -929,10 +942,17 @@ final class QuotaPulseAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
                 .first { FileManager.default.isExecutableFile(atPath: $0) } ?? "/usr/bin/python3"
             proc.executableURL = URL(fileURLWithPath: pyExe)
             proc.arguments = args
+            var env = ProcessInfo.processInfo.environment
+            let home = FileManager.default.homeDirectoryForCurrentUser.path
+            env["PATH"] = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" + (env["PATH"].map { ":\($0)" } ?? "")
+            proc.environment = env
             let outPipe = Pipe()
             proc.standardOutput = outPipe
             proc.standardError = FileHandle.nullDevice
             var decoded: AgentHubSnapshot? = nil
+            // Watchdog: never leave a hung scan process keeping the spinner alive forever
+            let watchdog = DispatchWorkItem { if proc.isRunning { proc.terminate() } }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 20.0, execute: watchdog)
             do {
                 try proc.run()
                 let data = outPipe.fileHandleForReading.readDataToEndOfFile()
@@ -941,6 +961,7 @@ final class QuotaPulseAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
                     decoded = try? JSONDecoder().decode(AgentHubSnapshot.self, from: data)
                 }
             } catch {}
+            watchdog.cancel()
             try? outPipe.fileHandleForReading.close()
             DispatchQueue.main.async {
                 guard let self = self else { return }
@@ -950,12 +971,21 @@ final class QuotaPulseAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
                     if ping {
                         self.store.showToast("已完成端口延迟探测")
                     }
+                } else {
+                    self.store.showToast("Agent 扫描超时或失败，已保留上次结果")
                 }
             }
         }
     }
 
+    private var isMutatingAgentConfig: Bool = false
+
     private func mutateAgentConfig(args: [String], successMsg: String) {
+        guard !isMutatingAgentConfig else {
+            store.showToast("上一个配置写入仍在进行中，请稍候")
+            return
+        }
+        isMutatingAgentConfig = true
         let scriptPath = agentHubScriptPath
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let proc = Process()
@@ -963,24 +993,40 @@ final class QuotaPulseAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
                 .first { FileManager.default.isExecutableFile(atPath: $0) } ?? "/usr/bin/python3"
             proc.executableURL = URL(fileURLWithPath: pyExe)
             proc.arguments = [scriptPath] + args
+            var env = ProcessInfo.processInfo.environment
+            let home = FileManager.default.homeDirectoryForCurrentUser.path
+            env["PATH"] = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" + (env["PATH"].map { ":\($0)" } ?? "")
+            proc.environment = env
             let outPipe = Pipe()
             proc.standardOutput = outPipe
             proc.standardError = FileHandle.nullDevice
             var ok = false
+            var errorHint: String? = nil
+            let watchdog = DispatchWorkItem { if proc.isRunning { proc.terminate() } }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 15.0, execute: watchdog)
             do {
                 try proc.run()
-                _ = outPipe.fileHandleForReading.readDataToEndOfFile()
+                let data = outPipe.fileHandleForReading.readDataToEndOfFile()
                 proc.waitUntilExit()
                 ok = (proc.terminationStatus == 0)
-            } catch {}
+                if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    if ok == false, let err = obj["error"] as? String, !err.isEmpty {
+                        errorHint = err
+                    }
+                }
+            } catch {
+                errorHint = "无法启动配置脚本"
+            }
+            watchdog.cancel()
             try? outPipe.fileHandleForReading.close()
             DispatchQueue.main.async {
                 guard let self = self else { return }
+                self.isMutatingAgentConfig = false
                 if ok {
                     self.store.showToast(successMsg)
                     self.scanAgents(ping: false)
                 } else {
-                    self.store.showToast("配置更新失败，请检查文件权限")
+                    self.store.showToast(errorHint.map { "配置更新失败：\($0)" } ?? "配置更新失败，请检查文件权限")
                 }
             }
         }
@@ -1139,31 +1185,64 @@ final class QuotaPulseAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
             }
         }
 
+        QuotaStore.isPreviewing = true
         loadCachedAgentHub()
 
-        // 1. Popover — Quota Tab (with Smart Routing Advisor + Heatmap)
+        // Deterministic visual QA state — never persisted to UserDefaults
         store.style = .liquidGlass
         store.heatmapPalette = .githubGreen
+        store.heatmapFilter = .all
+        store.heatmapMetric = .tokens
+        store.showRemaining = true
+        store.showHeatmapInPopover = true
+        store.hiddenProviders = []
         store.showSettings = false
         store.activeTab = .quota
         store.expandedProviderID = nil
-        snapshotView(PopoverRootView(store: store), name: "01_popover_quota_v3", bg: Color(red: 0.14, green: 0.16, blue: 0.22).opacity(0.72), dark: true)
+        let popBg = Color(red: 0.14, green: 0.16, blue: 0.22).opacity(0.72)
 
-        // 2. Popover — Analytics Tab (ccusage KPI + 7d Stacked Chart + Top Models)
+        // 1. Popover — Quota Tab (with Smart Routing Advisor + Heatmap)
+        snapshotView(PopoverRootView(store: store), name: "01_popover_quota_v3", bg: popBg, dark: true)
+
+        // 2. Popover — Analytics Tab (live KPI + 7d Stacked Chart + Top Models)
         store.activeTab = .analytics
-        snapshotView(PopoverRootView(store: store), name: "02_popover_analytics_v3", bg: Color(red: 0.14, green: 0.16, blue: 0.22).opacity(0.72), dark: true)
+        snapshotView(PopoverRootView(store: store), name: "02_popover_analytics_v3", bg: popBg, dark: true)
 
         // 3. Popover — Multi-Agent Hub Tab (Codex / Claude / T3 / OpenCode)
         store.activeTab = .agents
-        snapshotView(PopoverRootView(store: store), name: "03_popover_agents_v3", bg: Color(red: 0.14, green: 0.16, blue: 0.22).opacity(0.72), dark: true)
+        snapshotView(PopoverRootView(store: store), name: "03_popover_agents_v3", bg: popBg, dark: true)
 
         // 4. Command Center Window — Analytics Wide
         store.commandCenterSection = .analytics
-        snapshotView(CommandCenterRootView(store: store, disableScrollForSnapshot: true).frame(width: 790, height: 610), name: "04_command_center_analytics", bg: Color(red: 0.10, green: 0.12, blue: 0.16), dark: true)
+        snapshotView(CommandCenterRootView(store: store, disableScrollForSnapshot: true).frame(width: 790, height: 1120), name: "04_command_center_analytics", bg: Color(red: 0.10, green: 0.12, blue: 0.16), dark: true)
 
         // 5. Command Center Window — Quota Wide
         store.commandCenterSection = .quota
-        snapshotView(CommandCenterRootView(store: store, disableScrollForSnapshot: true).frame(width: 790, height: 590), name: "05_command_center_quota", bg: Color(red: 0.10, green: 0.12, blue: 0.16), dark: true)
+        snapshotView(CommandCenterRootView(store: store, disableScrollForSnapshot: true).frame(width: 790, height: 720), name: "05_command_center_quota", bg: Color(red: 0.10, green: 0.12, blue: 0.16), dark: true)
+
+        // 6. Command Center Window — Agents & Proxy Health
+        store.commandCenterSection = .agents
+        snapshotView(CommandCenterRootView(store: store, disableScrollForSnapshot: true).frame(width: 790, height: 960), name: "06_command_center_agents", bg: Color(red: 0.10, green: 0.12, blue: 0.16), dark: true)
+
+        // 7. Command Center Window — Unified MCP & Skills
+        store.commandCenterSection = .mcpSkills
+        snapshotView(CommandCenterRootView(store: store, disableScrollForSnapshot: true).frame(width: 790, height: 820), name: "07_command_center_mcp_skills", bg: Color(red: 0.10, green: 0.12, blue: 0.16), dark: true)
+
+        // 8. Popover — Settings Drawer
+        store.activeTab = .quota
+        store.showSettings = true
+        snapshotView(PopoverRootView(store: store), name: "08_popover_settings", bg: popBg, dark: true)
+
+        // 9. Popover — Expanded Provider with 24h Sparkline (Codex)
+        store.showSettings = false
+        store.activeTab = .quota
+        store.expandedProviderID = "codex"
+        snapshotView(PopoverRootView(store: store), name: "09_popover_expanded_trend", bg: popBg, dark: true)
+
+        // 10. Popover — Expanded OpenCode with burn-rate ETA warning
+        store.expandedProviderID = "opencode"
+        snapshotView(PopoverRootView(store: store), name: "10_popover_expanded_opencode", bg: popBg, dark: true)
+        store.expandedProviderID = nil
     }
 }
 

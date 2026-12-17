@@ -259,10 +259,12 @@ struct GitHubHeatmapView: View {
 
     @ViewBuilder
     private func providerBreakdownText(day: HeatmapDay) -> some View {
+        let otherCost = max(0.0, day.costUsd - day.antigravityCost - day.codexCost - day.opencodeCost)
         let parts: [String] = [
             day.antigravityTokens > 0 ? "AGY \(QPFormat.usd(day.antigravityCost))" : nil,
             day.codexTokens > 0 ? "CDX \(QPFormat.usd(day.codexCost))" : nil,
-            day.opencodeTokens > 0 ? "OC \(QPFormat.tokens(day.opencodeTokens))" : nil,
+            day.opencodeTokens > 0 ? "OC \(day.opencodeCost > 0.005 ? QPFormat.usd(day.opencodeCost) : QPFormat.tokens(day.opencodeTokens))" : nil,
+            otherCost > 0.05 ? "其他 \(QPFormat.usd(otherCost))" : nil,
         ].compactMap { $0 }
         if !parts.isEmpty {
             Text(parts.joined(separator: " · "))

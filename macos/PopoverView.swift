@@ -330,11 +330,18 @@ struct ProviderRowView: View {
     }
 
     private var secondarySignalText: (text: String, isWarning: Bool)? {
-        if provider.id == "codex", let count = provider.extras?.resetCreditsCount, count > 0 {
-            if let hrs = QPFormat.hoursUntil(provider.extras?.nextResetCreditExpiresAt, now: store.nowTick), hrs > 0, hrs < 36 {
-                return ("\(count)次免费重置 · \(Int(ceil(hrs)))h后过期", true)
+        if provider.id == "codex" {
+            if let count = provider.extras?.resetCreditsCount, count > 0 {
+                if let hrs = QPFormat.hoursUntil(provider.extras?.nextResetCreditExpiresAt, now: store.nowTick), hrs > 0, hrs < 36 {
+                    return ("\(count)次免费重置 · \(Int(ceil(hrs)))h后过期", true)
+                }
+                return ("\(count)次免费重置可用", false)
             }
-            return ("\(count)次免费重置可用", false)
+            if let sec = provider.secondaryWindow, let v = store.metricValue(sec) {
+                let short = sec.label.replacingOccurrences(of: "窗口", with: "").replacingOccurrences(of: "额度", with: "")
+                return ("\(short) \(Int(round(v)))%", false)
+            }
+            return nil
         }
         if provider.id == "antigravity", let sec = provider.secondaryWindow, let v = store.metricValue(sec) {
             return ("5小时 \(Int(round(v)))%", false)
@@ -436,7 +443,7 @@ struct ProviderRowView: View {
             if isExpanded {
                 VStack(alignment: .leading, spacing: 8) {
                     if let acct = provider.account, !acct.isEmpty {
-                        Text(acct)
+                        Text(QuotaStore.isPreviewing ? QPFormat.maskEmail(acct) : acct)
                             .font(.system(size: 10.5, design: .monospaced))
                             .foregroundColor(tokens.tertiaryText)
                     }
@@ -471,7 +478,10 @@ struct ProviderRowView: View {
                                 )
                             }
                         }
-                    } else if let pace = provider.headlineWindow?.pace, let delta = pace.deltaPercent {
+                    }
+
+                    // Pace insight (always shown, including multi-window providers)
+                    if let pace = provider.headlineWindow?.pace, let delta = pace.deltaPercent {
                         HStack(spacing: 6) {
                             Image(systemName: (pace.willLastToReset == false) ? "gauge.with.dots.needle.100percent" : "checkmark.circle")
                                 .font(.system(size: 10.5))
@@ -488,6 +498,11 @@ struct ProviderRowView: View {
                                     .foregroundColor(tokens.secondaryText)
                             }
                         }
+                    }
+
+                    // Rolling 24h history sparkline + recent burn rate / ETA
+                    if let trend = store.snapshot?.historyTrend?[provider.id], !trend.points.isEmpty {
+                        historyTrendRow(trend: trend, color: color)
                     }
 
                     // Subtle provider-specific telemetry footer
@@ -522,6 +537,119 @@ struct ProviderRowView: View {
                 .transition(.opacity)
             }
         }
+    }
+
+    @ViewBuilder
+    private func historyTrendRow(trend: HistoryTrend, color: Color) -> some View {
+        let span = trend.spanHours ?? 0
+        let burn = trend.recentBurnPct ?? 0
+        let ready = span >= 0.5 && burn > 0.05
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Image(systemName: "chart.xyaxis.line")
+                    .font(.system(size: 10))
+                    .foregroundColor(tokens.secondaryText)
+                if ready {
+                    Text("近 \(formatSpan(span)) 消耗 \(String(format: "%.1f", burn))%")
+                        .font(.system(size: 10.5).monospacedDigit())
+                        .foregroundColor(tokens.secondaryText)
+                    if let eta = trend.etaHours, eta > 0 {
+                        Text("· 约 \(formatETA(eta)) 后触顶")
+                            .font(.system(size: 10.5, weight: trend.willHitBeforeReset == true ? .medium : .regular).monospacedDigit())
+                            .foregroundColor(trend.willHitBeforeReset == true ? .orange : tokens.tertiaryText)
+                    }
+                } else if trend.sinceReset == true {
+                    Text("新周期开始，正在积累趋势样本")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(tokens.tertiaryText)
+                } else {
+                    Text("24h 趋势样本积累中（每轮刷新自动记录）")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(tokens.tertiaryText)
+                }
+                Spacer(minLength: 2)
+            }
+            QuotaSparkline(points: trend.points, color: color, height: 26)
+        }
+        .padding(.top, 1)
+    }
+
+    private func formatSpan(_ hours: Double) -> String {
+        if hours >= 1 { return String(format: "%.1f小时", hours) }
+        return "\(max(1, Int(round(hours * 60))))分钟"
+    }
+
+    private func formatETA(_ hours: Double) -> String {
+        if hours >= 48 {
+            let d = Int(hours) / 24
+            let h = (Int(hours) % 24) / 6 * 6
+            return h > 0 ? "\(d)天\(h)时" : "\(d)天"
+        }
+        if hours >= 24 {
+            let h = Int(round(hours - 24))
+            return h > 0 ? "1天\(h)时" : "24小时"
+        }
+        return String(format: "%.1f小时", hours)
+    }
+}
+
+// ============================================================================
+// Compact 24h Sparkline (Recent Quota Trajectory from Rolling History)
+// ============================================================================
+
+struct QuotaSparkline: View {
+    let points: [HistoryPoint]
+    let color: Color
+    var height: CGFloat = 26
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            let h = geo.size.height
+            let vals = points.map(\.v)
+            let minV = max(0.0, (vals.min() ?? 0.0) - 2.0)
+            let maxV = min(100.0, (vals.max() ?? 100.0) + 2.0)
+            let span = max(1.0, maxV - minV)
+            let firstT = points.first?.t ?? 0
+            let lastT = points.last?.t ?? 1
+            let timeSpan = max(1.0, lastT - firstT)
+            let coords: [CGPoint] = points.map { p in
+                let x = points.count == 1 ? w : w * CGFloat((p.t - firstT) / timeSpan)
+                let y = h - CGFloat((p.v - minV) / span) * (h - 6) - 3
+                return CGPoint(x: x, y: y)
+            }
+
+            ZStack {
+                if coords.count >= 2 {
+                    Path { path in
+                        path.move(to: CGPoint(x: coords[0].x, y: h))
+                        for c in coords { path.addLine(to: c) }
+                        path.addLine(to: CGPoint(x: coords[coords.count - 1].x, y: h))
+                        path.closeSubpath()
+                    }
+                    .fill(
+                        LinearGradient(
+                            colors: [color.opacity(0.28), color.opacity(0.02)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+
+                    Path { path in
+                        path.move(to: coords[0])
+                        for c in coords.dropFirst() { path.addLine(to: c) }
+                    }
+                    .stroke(color, style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
+                }
+                if let last = coords.last {
+                    Circle()
+                        .fill(color)
+                        .frame(width: 5, height: 5)
+                        .position(last)
+                }
+            }
+        }
+        .frame(height: height)
     }
 }
 
